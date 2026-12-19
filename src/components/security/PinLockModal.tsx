@@ -4,7 +4,7 @@ import {
   Check, AlertCircle, Loader2
 } from 'lucide-react';
 import { useFamily } from '../../context/FamilyContext';
-import { sendPinResetOtp } from '../../config/api';
+import { sendVerificationCode, verifyCode } from '../../config/api';
 
 export const PinLockModal: React.FC = () => {
   const {
@@ -24,8 +24,7 @@ export const PinLockModal: React.FC = () => {
   // Recovery modal state
   const [showRecovery, setShowRecovery] = useState<boolean>(false);
   const [recoveryStep, setRecoveryStep] = useState<'request' | 'verify' | 'new_pin'>('request');
-  const [recoveryEmail, setRecoveryEmail] = useState<string>(() => userProfile?.email || 'yamayev2010@yandex.ru');
-  const [generatedCode, setGeneratedCode] = useState<string>('');
+  const [recoveryEmail, setRecoveryEmail] = useState<string>(() => userProfile?.email || '');
   const [enteredCode, setEnteredCode] = useState<string>('');
   const [newPinValue, setNewPinValue] = useState<string>('');
   const [confirmPinValue, setConfirmPinValue] = useState<string>('');
@@ -86,7 +85,7 @@ export const PinLockModal: React.FC = () => {
     setEnteredCode('');
     setRecoveryError(null);
     setRecoverySuccess(null);
-    const emailToUse = userProfile?.email || recoveryEmail || 'yamayev2010@yandex.ru';
+    const emailToUse = userProfile?.email || recoveryEmail || '';
     setRecoveryEmail(emailToUse);
   };
 
@@ -101,38 +100,31 @@ export const PinLockModal: React.FC = () => {
     setIsSendingCode(true);
     setRecoveryError(null);
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    setGeneratedCode(otp);
-
-    try {
-      await sendPinResetOtp(cleanEmail, otp);
+    const res = await sendVerificationCode(cleanEmail, 'pin_reset');
+    setIsSendingCode(false);
+    if (res && res.success) {
       setRecoverySuccess(`📧 Код сброса отправлен на ${cleanEmail}`);
       setRecoveryStep('verify');
       setCountdown(60);
-    } catch (err: any) {
-      console.warn('sendPinResetOtp notice:', err);
-      // Fallback
-      setRecoverySuccess(`📧 Код отправлен на ${cleanEmail}`);
-      setRecoveryStep('verify');
-      setCountdown(60);
-    } finally {
-      setIsSendingCode(false);
+    } else {
+      setRecoveryError(res?.message || 'Не удалось отправить код.');
     }
   };
 
-  const handleVerifyOtp = (e: React.FormEvent) => {
+  const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (enteredCode.trim().length !== 6) {
       setRecoveryError('Введите полный 6-значный код безопасности.');
       return;
     }
-    if (enteredCode.trim() !== generatedCode) {
-      setRecoveryError('Неверный код безопасности. Проверьте почту.');
-      return;
-    }
     setRecoveryError(null);
-    setRecoverySuccess('✅ Код подтверждён! Задайте новый PIN-код или войдите без него.');
-    setRecoveryStep('new_pin');
+    const res = await verifyCode(recoveryEmail.trim().toLowerCase(), enteredCode.trim());
+    if (res && res.success) {
+      setRecoverySuccess('✅ Код подтверждён! Задайте новый PIN-код или войдите без него.');
+      setRecoveryStep('new_pin');
+    } else {
+      setRecoveryError(res?.message || 'Неверный код безопасности. Проверьте почту.');
+    }
   };
 
   const handleSaveNewPinAndUnlock = (e: React.FormEvent) => {

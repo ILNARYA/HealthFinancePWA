@@ -107,14 +107,14 @@ const HealthIndex: React.FC<Props> = ({
       )}
 
       {/* Month Selector Tabs */}
-      <div className="flex items-center justify-between bg-gray-100/80 dark:bg-[#1e2433] rounded-2xl p-1 mb-2 border border-gray-200/50 dark:border-gray-700/50">
+      <div className="flex items-center gap-1.5 bg-gray-100/80 dark:bg-[#1e2433] rounded-2xl p-1 mb-2 border border-gray-200/50 dark:border-gray-700/50 overflow-x-auto no-scrollbar">
         {availableMonths.map((m) => {
           const isSelected = selectedMonthId === m.id;
           return (
             <button
               key={m.id}
               onClick={() => onMonthChange(m.id)}
-              className={`flex-1 py-1.5 text-xs font-bold rounded-xl transition-all duration-200 ${
+              className={`flex-shrink-0 px-3 py-1.5 text-xs font-bold rounded-xl transition-all duration-200 whitespace-nowrap ${
                 isSelected
                   ? 'bg-white dark:bg-[#2b3347] text-purple-700 dark:text-purple-300 shadow-sm scale-[1.02]'
                   : 'text-gray-400 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'

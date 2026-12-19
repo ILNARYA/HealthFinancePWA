@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Lock, X, Check, AlertCircle, Mail, Loader2, ShieldCheck, ArrowLeft } from 'lucide-react';
 import { useFamily } from '../../context/FamilyContext';
-import { sendPinResetOtp } from '../../config/api';
+import { sendVerificationCode, verifyCode } from '../../config/api';
 
 interface Props {
   isOpen: boolean;
@@ -21,7 +21,6 @@ export const PinSetupModal: React.FC<Props> = ({ isOpen, onClose, onSuccess }) =
   const [success, setSuccess] = useState<boolean>(false);
 
   // Email OTP recovery state
-  const [otpCode, setOtpCode] = useState<string>('');
   const [enteredOtp, setEnteredOtp] = useState<string>('');
   const [isSendingOtp, setIsSendingOtp] = useState<boolean>(false);
   const [otpSent, setOtpSent] = useState<boolean>(false);
@@ -127,33 +126,35 @@ export const PinSetupModal: React.FC<Props> = ({ isOpen, onClose, onSuccess }) =
   };
 
   const handleSendOtp = async () => {
-    const targetEmail = userProfile.email || 'yamayev2010@yandex.ru';
+    const targetEmail = userProfile.email || '';
+    if (!targetEmail) {
+      setError('Не найден email аккаунта.');
+      return;
+    }
     setIsSendingOtp(true);
     setError(null);
-    const gen = Math.floor(100000 + Math.random() * 900000).toString();
-    setOtpCode(gen);
-
-    try {
-      await sendPinResetOtp(targetEmail, gen);
+    const res = await sendVerificationCode(targetEmail, 'pin_reset');
+    setIsSendingOtp(false);
+    if (res && res.success) {
       setOtpSent(true);
       setOtpCountdown(60);
-    } catch (err: any) {
-      console.warn('PIN reset OTP error:', err);
+    } else {
+      setError(res?.message || 'Не удалось отправить код.');
     }
-    setIsSendingOtp(false);
   };
 
-  const handleVerifyOtp = () => {
+  const handleVerifyOtp = async () => {
     if (enteredOtp.trim().length !== 6) {
       setError('Введите полный 6-значный код из письма.');
       return;
     }
-    if (enteredOtp.trim() !== otpCode) {
-      setError('Неверный код безопасности. Проверьте почту.');
-      return;
-    }
     setError(null);
-    setStep('create');
+    const res = await verifyCode(userProfile.email || '', enteredOtp.trim());
+    if (res && res.success) {
+      setStep('create');
+    } else {
+      setError(res?.message || 'Неверный код безопасности. Проверьте почту.');
+    }
   };
 
   const handleReset = () => {

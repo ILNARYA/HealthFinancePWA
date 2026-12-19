@@ -1,7 +1,14 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import type { FamilyMember, UserProfile, FamilyInvite } from '../types';
-import { allDemoExpenses } from '../data/demo';
-import { DEFAULT_APPS_SCRIPT_URL, getAppsScriptUrl, saveAppsScriptUrl } from '../config/api';
+import {
+  DEFAULT_APPS_SCRIPT_URL,
+  getAppsScriptUrl,
+  saveAppsScriptUrl,
+  pullAll,
+  syncExpenseRemote,
+  deleteExpenseRemote as deleteExpenseRemoteApi,
+  syncBiomarkersRemote,
+} from '../config/api';
 
 export interface GoogleAccountInfo {
   connected: boolean;
@@ -16,12 +23,9 @@ interface FamilyContextType {
   // Authentication & Session
   isAuthenticated: boolean;
   login: (credentials?: { email?: string; personalId?: string; password?: string; userData?: any }) => boolean;
-  loginWithGoogle: (email?: string, name?: string) => void;
-  loginAsMember: (personalIdOrId: string) => void;
   register: (registrationData: Partial<UserProfile>) => void;
   logout: () => void;
   resetToNewUser: () => void;
-  loadDemoData: () => void;
   // Current Adult User Profile (Individual cabinet)
   userProfile: UserProfile;
   updateUserProfile: (data: Partial<UserProfile>) => void;
@@ -65,16 +69,13 @@ interface FamilyContextType {
   setPinCode: (pin: string) => void;
   setIsPinSet: (enabled: boolean) => void;
   setPrivacyMode: (enabled: boolean) => void;
-  setTwoFactorEnabled: (enabled: boolean) => void;
+  setTwoFactorEnabled: (enabled: boolean, secret?: string) => void;
   lockApp: () => void;
   unlockApp: (pin: string) => boolean;
   unlockDirectly: () => void;
   showPinSetupModal: boolean;
   openPinSetup: () => void;
   closePinSetup: () => void;
-  // Demo mode vs Clean User state
-  isDemoMode: boolean;
-  setIsDemoMode: (val: boolean) => void;
   purgeAllDataAndReset: () => void;
   // Google Account & Sheets Sync
   googleAccount: GoogleAccountInfo;
@@ -86,29 +87,10 @@ interface FamilyContextType {
   connectGoogleAccount: () => void;
   disconnectGoogleAccount: () => void;
   syncWithGoogleSheets: () => Promise<boolean>;
+  pushExpense: (data: Record<string, unknown>) => Promise<any>;
+  deleteExpenseRemote: (id: string) => Promise<any>;
+  pushBiomarkers: (items: Record<string, unknown>[]) => Promise<any>;
 }
-
-export const defaultUserProfile: UserProfile = {
-  id: 'user_head',
-  personalId: 'MED-1001',
-  firstName: 'Алексей',
-  lastName: 'Иванов',
-  middleName: '',
-  email: 'alex.ivanov@example.com',
-  birthDate: '1995-05-15',
-  birthYear: 1995,
-  gender: 'male',
-  height: 180,
-  weight: 76,
-  bmi: 23.5,
-  bloodType: 'A(II) Rh+',
-  policyOMS: '1694 0000 0000 0000',
-  policyDMS: 'Премиум ДМС',
-  avatar: 'АИ',
-  familyRole: 'head',
-  familyName: 'Семья Ивановых',
-  googleConnected: false,
-};
 
 export const emptyUserProfile: UserProfile = {
   id: 'user_new',
@@ -132,158 +114,31 @@ export const emptyUserProfile: UserProfile = {
   googleConnected: false,
 };
 
-export const knownAdultRegistry: UserProfile[] = [
-  {
-    id: 'user_elena',
-    personalId: 'MED-2002',
-    firstName: 'Елена',
-    lastName: 'Иванова',
-    email: 'elena.ivanova@example.com',
-    birthDate: '1997-07-20',
-    birthYear: 1997,
-    gender: 'female',
-    height: 168,
-    weight: 56,
-    bmi: 19.8,
-    bloodType: 'B(III) Rh+',
-    policyOMS: '1694 1111 2222 3333',
-    policyDMS: 'Ингосстрах Премиум',
-    avatar: 'ЕИ',
-    familyRole: 'spouse',
-    familyName: 'Семья Ивановых',
-    googleConnected: true,
-  },
-  {
-    id: 'user_dmitriy',
-    personalId: 'MED-3003',
-    firstName: 'Дмитрий',
-    lastName: 'Смирнов',
-    middleName: 'Алексеевич',
-    email: 'dmitriy.smirnov@example.com',
-    birthDate: '1992-03-10',
-    birthYear: 1992,
-    gender: 'male',
-    height: 184,
-    weight: 82,
-    bmi: 24.2,
-    bloodType: 'A(II) Rh+',
-    policyOMS: '1694 4444 5555 6666',
-    avatar: 'ДС',
-    familyRole: 'parent',
-    familyName: 'Семья Смирновых (Родственники)',
-    googleConnected: true,
-  },
+const USER_DATA_KEYS = [
+  'app-user-profile', 'app-family-members', 'app-family-invites', 'app-family-name',
+  'app-active-member-id', 'app-expenses-list', 'app-last-analysis', 'app-users-registry-db',
+  'app-pin-code', 'app-pin-enabled', 'app-2fa-enabled', 'app-privacy-mode', 'app-view-scope',
+  'app-google-account', 'app-last-sync-time', 'app-is-authenticated', 'app-is-demo', 'app-gemini-api-key',
 ];
 
-const defaultMembers: FamilyMember[] = [
-  {
-    id: 'member_head',
-    name: 'Алексей',
-    lastName: 'Иванов',
-    personalId: 'MED-1001',
-    role: 'head',
-    roleLabel: 'Глава семьи',
-    birthYear: 1995,
-    gender: 'male',
-    height: 180,
-    weight: 76,
-    bmi: 23.5,
-    bloodType: 'A(II) Rh+',
-    policyOMS: '1694 0000 0000 0000',
-    policyDMS: 'Премиум ДМС',
-    avatar: 'АИ',
-    color: '#7c3aed',
-    healthScore: 88.2,
-    analysesCount: 8,
-    expensesTotal: 33050,
-    allergies: ['Пенициллин'],
-    chronicNotes: 'Мониторинг холестерина и СКФ (почки)',
-    inviteStatus: 'active',
-  },
-  {
-    id: 'member_spouse',
-    name: 'Елена',
-    lastName: 'Иванова',
-    personalId: 'MED-2002',
-    role: 'spouse',
-    roleLabel: 'Супруга',
-    birthYear: 1997,
-    gender: 'female',
-    height: 168,
-    weight: 56,
-    bmi: 19.8,
-    bloodType: 'B(III) Rh+',
-    policyOMS: '1694 1111 2222 3333',
-    policyDMS: 'Ингосстрах Премиум',
-    avatar: 'ЕИ',
-    color: '#ec4899',
-    healthScore: 92.4,
-    analysesCount: 5,
-    expensesTotal: 18400,
-    allergies: ['Цветение березы'],
-    chronicNotes: 'Ферритин, контроль железа и ТТГ',
-    inviteStatus: 'active',
-  },
-  {
-    id: 'member_child',
-    name: 'Михаил',
-    lastName: 'Иванов',
-    personalId: 'MED-CH-01',
-    role: 'child',
-    roleLabel: 'Сын',
-    birthYear: 2022,
-    gender: 'male',
-    height: 104,
-    weight: 16,
-    bmi: 14.8,
-    bloodType: 'A(II) Rh+',
-    policyOMS: '1694 7777 8888 9999',
-    avatar: 'МИ',
-    color: '#3b82f6',
-    healthScore: 95.0,
-    analysesCount: 3,
-    expensesTotal: 12200,
-    allergies: ['Арахис'],
-    chronicNotes: 'Календарь детских прививок и педиатр',
-    isVerifiedChild: true,
-    inviteStatus: 'active',
-  },
-];
-
-const defaultInvites: FamilyInvite[] = [
-  {
-    id: 'inv_dmitriy',
-    fromUserId: 'user_dmitriy',
-    fromUserName: 'Дмитрий',
-    fromUserSurname: 'Смирнов',
-    toPersonalId: 'MED-1001',
-    familyName: 'Семья Смирновых (Родственники)',
-    role: 'parent',
-    roleLabel: 'Родственник',
-    status: 'pending',
-    createdAt: 'Сегодня, 10:15',
-  },
-];
+/**
+ * Полная очистка пользовательских данных при выходе или смене аккаунта.
+ * Сохраняется только URL шлюза Apps Script (общий для устройства/семьи) и тема оформления.
+ */
+function clearUserDataKeepGateway() {
+  try {
+    USER_DATA_KEYS.forEach((k) => localStorage.removeItem(k));
+    Object.keys(localStorage).forEach((k) => {
+      if (k.startsWith('app-2fa-')) localStorage.removeItem(k);
+    });
+  } catch (e) {
+    console.warn('clearUserData error:', e);
+  }
+}
 
 const FamilyContext = createContext<FamilyContextType | undefined>(undefined);
 
 export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  // Demo Mode tracker: MUST NEVER be true if the user is registered with a real email
-  const [isDemoMode, setIsDemoModeState] = useState<boolean>(() => {
-    try {
-      const savedProfile = JSON.parse(localStorage.getItem('app-user-profile') || '{}');
-      if (savedProfile.email && savedProfile.email !== 'alex.ivanov@example.com') {
-        localStorage.setItem('app-is-demo', 'false');
-        return false;
-      }
-    } catch {}
-    return localStorage.getItem('app-is-demo') === 'true';
-  });
-  const setIsDemoMode = (val: boolean) => {
-    setIsDemoModeState(val);
-    localStorage.setItem('app-is-demo', String(val));
-  };
-
   // View Scope: 'personal' (Только мои данные) vs 'family' (Сводный семейный бюджет и анализы)
   const [viewScope, setViewScopeState] = useState<'personal' | 'family'>(() => {
     return (localStorage.getItem('app-view-scope') as 'personal' | 'family') || 'family';
@@ -319,30 +174,26 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [userProfile, setUserProfile] = useState<UserProfile>(() => {
     const saved = localStorage.getItem('app-user-profile');
     if (saved) return JSON.parse(saved);
-    const isDemo = localStorage.getItem('app-is-demo') === 'true';
-    return isDemo ? defaultUserProfile : emptyUserProfile;
+    return emptyUserProfile;
   });
 
   // Family Group Name
   const [familyName, setFamilyNameState] = useState<string>(() => {
     const saved = localStorage.getItem('app-family-name');
     if (saved) return saved;
-    const isDemo = localStorage.getItem('app-is-demo') === 'true';
-    return isDemo ? 'Семья Ивановых' : 'Моя семья';
+    return 'Моя семья';
   });
 
   const [members, setMembers] = useState<FamilyMember[]>(() => {
     const saved = localStorage.getItem('app-family-members');
     if (saved) return JSON.parse(saved);
-    const isDemo = localStorage.getItem('app-is-demo') === 'true';
-    return isDemo ? defaultMembers : [];
+    return [];
   });
 
   const [invites, setInvites] = useState<FamilyInvite[]>(() => {
     const saved = localStorage.getItem('app-family-invites');
     if (saved) return JSON.parse(saved);
-    const isDemo = localStorage.getItem('app-is-demo') === 'true';
-    return isDemo ? defaultInvites : [];
+    return [];
   });
 
   const [activeMemberId, setActiveMemberId] = useState<string>(() => {
@@ -363,11 +214,15 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return localStorage.getItem('app-privacy-mode') === 'true';
   });
 
+  const currentEmail = (userProfile?.email || '').toLowerCase().trim();
+
   const [twoFactorEnabled, setTwoFactorEnabledState] = useState<boolean>(() => {
-    return localStorage.getItem('app-2fa-enabled') === 'true';
+    return Boolean(currentEmail && localStorage.getItem(`app-2fa-${currentEmail}`) === 'true');
   });
 
-  const totpSecret = 'JBSWY3DPEHPK3PXP'; // Standard Base32 TOTP demo secret key
+  const [totpSecret, setTotpSecretState] = useState<string>(() => {
+    return currentEmail ? (localStorage.getItem(`app-2fa-secret-${currentEmail}`) || '') : '';
+  });
 
   const [isLocked, setIsLocked] = useState<boolean>(() => {
     const pin = localStorage.getItem('app-pin-code');
@@ -396,8 +251,10 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const hashQuery = window.location.hash.includes('?') ? window.location.hash.split('?')[1] : '';
       const hashParams = new URLSearchParams(hashQuery);
       const incomingUrl =
+        urlParams.get('api') ||
         urlParams.get('syncUrl') ||
         urlParams.get('scriptUrl') ||
+        hashParams.get('api') ||
         hashParams.get('syncUrl') ||
         hashParams.get('scriptUrl');
       if (incomingUrl) {
@@ -421,54 +278,13 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   useEffect(() => {
     localStorage.setItem('app-user-profile', JSON.stringify(userProfile));
-    // If the active profile has a real email (not Ivanov demo), guarantee demo mode is false and purge demo expenses
-    if (userProfile.email && userProfile.email !== 'alex.ivanov@example.com') {
-      setIsDemoModeState(false);
-      localStorage.setItem('app-is-demo', 'false');
-      try {
-        const savedExpenses = localStorage.getItem('app-expenses-list');
-        if (savedExpenses) {
-          const parsed = JSON.parse(savedExpenses);
-          if (Array.isArray(parsed)) {
-            const demoIds = new Set(['e1','e2','e3','e4','e5','e6','e7','oe1','oe2','oe3','oe4','oe5','oe6','oe7','se1','se2','se3','se4','se5']);
-            const clean = parsed.filter((e: any) => !demoIds.has(e.id));
-            if (clean.length !== parsed.length) {
-              localStorage.setItem('app-expenses-list', JSON.stringify(clean));
-            }
-          }
-        }
-      } catch {}
-
-      // If members array still contains Ivanov demo members, replace with the real user's profile member
-      if (members.some((m) => m.id === 'member_head' || m.name === 'Алексей' || m.id === 'member_spouse')) {
-        const userMember: FamilyMember = {
-          id: userProfile.id || 'head_user',
-          name: userProfile.firstName || 'Пользователь',
-          lastName: userProfile.lastName || '',
-          personalId: userProfile.personalId || 'MED-NEW',
-          role: 'head',
-          roleLabel: 'Глава семьи',
-          birthYear: userProfile.birthYear,
-          gender: userProfile.gender,
-          height: userProfile.height,
-          weight: userProfile.weight,
-          bmi: userProfile.bmi,
-          bloodType: userProfile.bloodType,
-          policyOMS: userProfile.policyOMS,
-          avatar: userProfile.avatar || '👤',
-          color: '#7c3aed',
-          healthScore: 0,
-          analysesCount: 0,
-          expensesTotal: 0,
-          inviteStatus: 'active',
-        };
-        setMembers([userMember]);
-        setActiveMemberId(userMember.id);
-        localStorage.setItem('app-family-members', JSON.stringify([userMember]));
-        localStorage.setItem('app-active-member-id', userMember.id);
-      }
-    }
   }, [userProfile]);
+
+  useEffect(() => {
+    const email = (userProfile?.email || '').toLowerCase().trim();
+    setTwoFactorEnabledState(Boolean(email && localStorage.getItem(`app-2fa-${email}`) === 'true'));
+    setTotpSecretState(email ? (localStorage.getItem(`app-2fa-secret-${email}`) || '') : '');
+  }, [userProfile?.email]);
 
   useEffect(() => {
     localStorage.setItem('app-family-name', familyName);
@@ -551,9 +367,7 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return { success: false, message: `Пользователь с ID ${cleanId} уже состоит в вашей семье.` };
     }
 
-    // Search registry
-    const foundUser = knownAdultRegistry.find((u) => u.personalId.toUpperCase() === cleanId);
-    const targetName = foundUser ? `${foundUser.firstName} ${foundUser.lastName}` : `Пользователь ${cleanId}`;
+    const targetName = `Пользователь ${cleanId}`;
 
     const roleLabels: Record<FamilyInvite['role'], string> = {
       spouse: 'Супруг(а)',
@@ -575,32 +389,6 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     setInvites((prev) => [newInvite, ...prev]);
-
-    // If it's a known demo user (like Alina or Rustam), automatically simulate member addition with invite pending/active
-    if (foundUser) {
-      const newMember: FamilyMember = {
-        id: foundUser.id,
-        name: foundUser.firstName,
-        lastName: foundUser.lastName,
-        personalId: foundUser.personalId,
-        role: role as FamilyMember['role'],
-        roleLabel: roleLabels[role],
-        birthYear: foundUser.birthYear,
-        gender: foundUser.gender,
-        height: foundUser.height,
-        weight: foundUser.weight,
-        bmi: foundUser.bmi,
-        bloodType: foundUser.bloodType,
-        policyOMS: foundUser.policyOMS,
-        avatar: foundUser.avatar,
-        color: role === 'spouse' ? '#ec4899' : '#10b981',
-        healthScore: 91.0,
-        analysesCount: 4,
-        expensesTotal: 14500,
-        inviteStatus: 'active',
-      };
-      setMembers((prev) => [...prev.filter((m) => m.id !== foundUser.id), newMember]);
-    }
 
     return {
       success: true,
@@ -631,7 +419,7 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     policyOMS: string;
   }) => {
     const isSameSurname = childData.lastName.trim().toLowerCase() === userProfile.lastName.trim().toLowerCase();
-    const age = 2026 - childData.birthYear;
+    const age = new Date().getFullYear() - childData.birthYear;
     const isUnder20 = age < 20;
 
     if (!isSameSurname) {
@@ -668,9 +456,9 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       policyOMS: childData.policyOMS || '1694 0000 0000 0000',
       avatar: childData.firstName.slice(0, 2).toUpperCase(),
       color: childData.gender === 'male' ? '#3b82f6' : '#f43f5e',
-      healthScore: 94.0,
-      analysesCount: 2,
-      expensesTotal: 8400,
+      healthScore: 0,
+      analysesCount: 0,
+      expensesTotal: 0,
       isVerifiedChild: true,
       inviteStatus: 'active',
     };
@@ -716,12 +504,21 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     localStorage.setItem('app-privacy-mode', String(enabled));
   };
 
-  const setTwoFactorEnabled = (enabled: boolean) => {
+  const setTwoFactorEnabled = (enabled: boolean, secret?: string) => {
+    const email = (userProfile?.email || '').toLowerCase().trim();
     setTwoFactorEnabledState(enabled);
-    localStorage.setItem('app-2fa-enabled', String(enabled));
-    if (userProfile && userProfile.email) {
-      localStorage.setItem(`app-2fa-${userProfile.email.toLowerCase().trim()}`, String(enabled));
+    if (email) {
+      localStorage.setItem(`app-2fa-${email}`, String(enabled));
+      if (enabled && secret) {
+        localStorage.setItem(`app-2fa-secret-${email}`, secret);
+        setTotpSecretState(secret);
+      }
+      if (!enabled) {
+        localStorage.removeItem(`app-2fa-secret-${email}`);
+        setTotpSecretState('');
+      }
     }
+    localStorage.setItem('app-2fa-enabled', String(enabled));
     setUserProfile((prev) => ({ ...prev, twoFactorEnabled: enabled }));
     try {
       const db = JSON.parse(localStorage.getItem('app-users-registry-db') || '[]');
@@ -730,7 +527,7 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           (userProfile.email && u.email?.toLowerCase() === userProfile.email.toLowerCase()) ||
           (userProfile.personalId && u.personalId === userProfile.personalId)
         ) {
-          return { ...u, twoFactorEnabled: enabled };
+          return { ...u, twoFactorEnabled: enabled, totpSecret: enabled && secret ? secret : (u.totpSecret || '') };
         }
         return u;
       });
@@ -809,57 +606,91 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
   };
 
-  const syncWithGoogleSheets = async (): Promise<boolean> => {
-    const now = Date.now();
-    setLastSyncTime(now);
-    localStorage.setItem('app-last-sync-time', String(now));
+  const familyId = userProfile?.personalId || '';
+  const syncLockRef = React.useRef<Promise<unknown>>(Promise.resolve());
 
-    if (!appsScriptUrl) {
-      await new Promise((r) => setTimeout(r, 600));
-      setGoogleAccount((prev) => ({
-        ...prev,
-        lastSynced: 'Только что (локально)',
-      }));
-      return true;
-    }
+  const withSyncLock = async <T,>(task: () => Promise<T>): Promise<T> => {
+    const run = syncLockRef.current.then(task, task);
+    syncLockRef.current = run.catch(() => {});
+    return run;
+  };
 
+  const mergeExpenses = (remote: any[]) => {
     try {
-      const res = await fetch(`${appsScriptUrl}?table=expenses`);
-      const json = await res.json();
-      if (json && json.data && Array.isArray(json.data)) {
-        const synced = json.data.map((r: any) => ({
-          id: String(r['ID_Траты'] || crypto.randomUUID()),
+      const local: any[] = JSON.parse(localStorage.getItem('app-expenses-list') || '[]');
+      const map = new Map<string, any>();
+      local.forEach((e: any) => map.set(String(e.id), e));
+      remote.forEach((r: any) => {
+        const id = String(r['ID_Траты'] || r.id || '');
+        if (!id) return;
+        map.set(id, {
+          id,
           date: String(r['Дата'] || new Date().toISOString().split('T')[0]),
           category: r['Категория_расхода'] || 'doctor',
           title: String(r['Название_услуги_или_лекарства'] || 'Медицинская услуга'),
           amount: Number(r['Сумма_руб'] || 0),
           doctor: r['Клиника_или_Врач'] ? String(r['Клиника_или_Врач']) : undefined,
           specialty: r['Специальность'] ? String(r['Специальность']) : undefined,
-        }));
-        if (synced.length > 0) {
-          localStorage.setItem('app-expenses-list', JSON.stringify(synced));
-        }
-      }
+          memberId: r['Персональный_ID'] ? String(r['Персональный_ID']) : undefined,
+          memberName: r['Член_семьи'] ? String(r['Член_семьи']) : undefined,
+        });
+      });
+      localStorage.setItem('app-expenses-list', JSON.stringify(Array.from(map.values())));
+    } catch {}
+  };
 
-      setGoogleAccount((prev) => ({
-        ...prev,
-        lastSynced: 'Только что (Google Sheets API)',
-      }));
-      return true;
-    } catch (err) {
-      console.error('Apps Script Sync failed:', err);
-      setGoogleAccount((prev) => ({
-        ...prev,
-        lastSynced: 'Ошибка связи с Apps Script',
-      }));
+  const syncWithGoogleSheets = async (): Promise<boolean> => {
+    const now = Date.now();
+    setLastSyncTime(now);
+    localStorage.setItem('app-last-sync-time', String(now));
+
+    if (!appsScriptUrl || !familyId) {
+      setGoogleAccount((prev) => ({ ...prev, lastSynced: 'Нет шлюза или familyId' }));
       return false;
     }
+
+    return withSyncLock(async () => {
+      try {
+        const res = await pullAll(familyId);
+        if (res && res.success) {
+          if (Array.isArray(res.expenses)) mergeExpenses(res.expenses);
+          if (Array.isArray(res.biomarkers)) localStorage.setItem('app-biomarkers-list', JSON.stringify(res.biomarkers));
+          setGoogleAccount((prev) => ({ ...prev, lastSynced: 'Только что (pullAll)' }));
+          return true;
+        }
+        setGoogleAccount((prev) => ({ ...prev, lastSynced: 'Ошибка синхронизации' }));
+        return false;
+      } catch (err) {
+        console.error('Apps Script Sync failed:', err);
+        setGoogleAccount((prev) => ({ ...prev, lastSynced: 'Ошибка связи' }));
+        return false;
+      }
+    });
+  };
+
+  const pushExpense = (data: Record<string, unknown>) => {
+    if (!familyId) return Promise.resolve({ success: false, error: 'FAMILY_REQUIRED' });
+    return withSyncLock(() => syncExpenseRemote(familyId, data));
+  };
+
+  const deleteExpenseRemote = (id: string) => {
+    if (!familyId) return Promise.resolve({ success: false, error: 'FAMILY_REQUIRED' });
+    return withSyncLock(() => deleteExpenseRemoteApi(familyId, id));
+  };
+
+  const pushBiomarkers = (items: Record<string, unknown>[]) => {
+    if (!familyId) return Promise.resolve({ success: false, error: 'FAMILY_REQUIRED' });
+    return withSyncLock(() => syncBiomarkersRemote(familyId, items));
   };
 
   const login = (credentials?: { email?: string; personalId?: string; password?: string; userData?: any }): boolean => {
     // 1. If explicit verified user profile is passed (from AuthPage)
     if (credentials?.userData) {
       const u = credentials.userData;
+      const newEmail = (u.email || credentials.email || '').toLowerCase().trim();
+      if (newEmail && userProfile.email && newEmail !== userProfile.email.toLowerCase().trim()) {
+        clearUserDataKeepGateway();
+      }
       const profile: UserProfile = {
         id: u.id || `user_${Date.now()}`,
         personalId: u.personalId || `MED-${Math.floor(1000 + Math.random() * 9000)}`,
@@ -909,19 +740,12 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setActiveMemberId(member.id);
       setFamilyNameState(profile.familyName);
       setIsAuthenticatedState(true);
-      setIsDemoModeState(false);
-      localStorage.setItem('app-is-demo', 'false');
       localStorage.setItem('app-is-authenticated', 'true');
       localStorage.setItem('app-user-profile', JSON.stringify(profile));
       localStorage.setItem('app-family-members', JSON.stringify([member]));
       localStorage.setItem('app-family-invites', JSON.stringify([]));
       localStorage.setItem('app-family-name', profile.familyName);
       localStorage.setItem('app-active-member-id', member.id);
-      localStorage.setItem('app-expenses-list', JSON.stringify([]));
-      localStorage.removeItem('app-last-analysis');
-      const user2fa = Boolean(profile.twoFactorEnabled) || localStorage.getItem(`app-2fa-${profile.email.toLowerCase()}`) === 'true';
-      setTwoFactorEnabledState(user2fa);
-      localStorage.setItem('app-2fa-enabled', String(user2fa));
       return true;
     }
 
@@ -931,16 +755,7 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const clean = (credentials.personalId || credentials.email || '').trim().toLowerCase();
 
-    // 2. Check knownAdultRegistry (Aleksey Ivanov, Alina, etc.)
-    const foundAdult = knownAdultRegistry.find(
-      (u) => u.personalId.toLowerCase() === clean || u.email.toLowerCase() === clean
-    );
-    if (foundAdult) {
-      loginAsMember(foundAdult.personalId);
-      return true;
-    }
-
-    // 3. Check persistent database of registered users in localStorage
+    // 2. Check persistent database of registered users in localStorage
     try {
       const existingUsers = JSON.parse(localStorage.getItem('app-users-registry-db') || '[]');
       const registeredUser = existingUsers.find(
@@ -953,7 +768,7 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       console.warn('Failed reading users registry:', e);
     }
 
-    // 4. Check currently saved profile in localStorage
+    // 3. Check currently saved profile in localStorage
     try {
       const savedProfile = JSON.parse(localStorage.getItem('app-user-profile') || '{}');
       if (savedProfile.email && savedProfile.email.toLowerCase() === clean) {
@@ -965,33 +780,16 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return false;
   };
 
-  const loginAsMember = (personalIdOrId: string) => {
-    const clean = personalIdOrId.trim().toUpperCase();
-    const foundRegistry = knownAdultRegistry.find(
-      (u) => u.personalId.toUpperCase() === clean || u.id.toLowerCase() === personalIdOrId.toLowerCase()
-    );
-    if (foundRegistry) {
-      setUserProfile(foundRegistry);
-      const correspondingMember = members.find(
-        (m) => m.personalId?.toUpperCase() === clean || m.name.toLowerCase() === foundRegistry.firstName.toLowerCase()
-      );
-      if (correspondingMember) {
-        setActiveMemberId(correspondingMember.id);
-      }
-      setIsAuthenticatedState(true);
-      localStorage.setItem('app-is-authenticated', 'true');
-    }
-  };
-
   const register = (data: Partial<UserProfile>) => {
-    const personalId = `MED-${Math.floor(1000 + Math.random() * 9000)}`;
+    clearUserDataKeepGateway();
+    const personalId = data.personalId || `MED-${Math.floor(1000 + Math.random() * 9000)}`;
     const heightM = (data.height || 170) / 100;
     const bmiVal = data.height && data.weight
       ? Math.round((data.weight / (heightM * heightM)) * 10) / 10
       : 22.0;
 
     const newProfile: UserProfile = {
-      id: `user_${Date.now()}`,
+      id: data.id || `user_${Date.now()}`,
       personalId,
       firstName: data.firstName || 'Новый',
       lastName: data.lastName || 'Пользователь',
@@ -1040,97 +838,16 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setActiveMemberId(newMember.id);
     setFamilyNameState('Моя семья');
     setIsAuthenticatedState(true);
-    setIsDemoModeState(false);
-    localStorage.setItem('app-is-demo', 'false');
     localStorage.setItem('app-is-authenticated', 'true');
     localStorage.setItem('app-user-profile', JSON.stringify(newProfile));
     localStorage.setItem('app-family-members', JSON.stringify([newMember]));
     localStorage.setItem('app-family-invites', JSON.stringify([]));
     localStorage.setItem('app-family-name', newProfile.familyName);
     localStorage.setItem('app-active-member-id', newMember.id);
-    localStorage.setItem('app-expenses-list', JSON.stringify([]));
-    localStorage.removeItem('app-last-analysis');
-  };
-
-  const loginWithGoogle = (emailParam?: string, nameParam?: string) => {
-    const email = emailParam || 'demo.family@gmail.com';
-    const fullName = nameParam || (emailParam ? 'Пользователь' : 'Алексей Иванов');
-    const parts = fullName.trim().split(' ');
-    const firstName = parts[0] || 'Пользователь';
-    const lastName = parts.length > 1 ? parts.slice(1).join(' ') : 'Иванов';
-
-    const googleProfile: UserProfile = {
-      id: `user_google_${Date.now()}`,
-      personalId: `MED-${Math.floor(1000 + Math.random() * 9000)}`,
-      firstName,
-      lastName,
-      middleName: '',
-      email,
-      birthDate: '1995-05-15',
-      birthYear: 1995,
-      gender: 'male',
-      height: 180,
-      weight: 76,
-      bmi: 23.5,
-      bloodType: 'A(II) Rh+',
-      policyOMS: '',
-      policyDMS: '',
-      avatar: `${firstName.slice(0, 1)}${lastName.slice(0, 1)}`.toUpperCase(),
-      familyRole: 'head',
-      familyName: 'Моя семья',
-      googleConnected: true,
-    };
-
-    const googleMember: FamilyMember = {
-      id: googleProfile.id,
-      name: googleProfile.firstName,
-      lastName: googleProfile.lastName,
-      personalId: googleProfile.personalId,
-      role: googleProfile.familyRole as FamilyMember['role'],
-      roleLabel: 'Глава семьи',
-      birthYear: googleProfile.birthYear,
-      gender: googleProfile.gender,
-      height: googleProfile.height,
-      weight: googleProfile.weight,
-      bmi: googleProfile.bmi,
-      bloodType: googleProfile.bloodType,
-      policyOMS: googleProfile.policyOMS,
-      avatar: googleProfile.avatar,
-      color: '#7c3aed',
-      healthScore: 0,
-      analysesCount: 0,
-      expensesTotal: 0,
-      inviteStatus: 'active',
-    };
-
-    setUserProfile(googleProfile);
-    setMembers([googleMember]);
-    setInvites([]);
-    setActiveMemberId(googleMember.id);
-    setFamilyNameState(googleProfile.familyName);
-    setIsAuthenticatedState(true);
-    setIsDemoModeState(false);
-    localStorage.setItem('app-is-demo', 'false');
-    localStorage.setItem('app-is-authenticated', 'true');
-    localStorage.setItem('app-user-profile', JSON.stringify(googleProfile));
-    localStorage.setItem('app-family-members', JSON.stringify([googleMember]));
-    localStorage.setItem('app-family-invites', JSON.stringify([]));
-    localStorage.setItem('app-family-name', googleProfile.familyName);
-    localStorage.setItem('app-active-member-id', googleMember.id);
-    localStorage.setItem('app-expenses-list', JSON.stringify([]));
-    localStorage.removeItem('app-last-analysis');
   };
 
   const resetToNewUser = () => {
-    localStorage.setItem('app-is-demo', 'false');
-    setIsDemoModeState(false);
-    localStorage.removeItem('app-user-profile');
-    localStorage.removeItem('app-family-members');
-    localStorage.removeItem('app-family-invites');
-    localStorage.removeItem('app-family-name');
-    localStorage.removeItem('app-active-member-id');
-    localStorage.setItem('app-expenses-list', JSON.stringify([]));
-    localStorage.removeItem('app-last-analysis');
+    clearUserDataKeepGateway();
     localStorage.setItem('app-is-authenticated', 'false');
 
     setIsAuthenticatedState(false);
@@ -1139,6 +856,11 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setInvites([]);
     setActiveMemberId('');
     setFamilyNameState('Моя семья');
+    setPinCodeState('');
+    setIsPinSetState(false);
+    setTwoFactorEnabledState(false);
+    setTotpSecretState('');
+    setIsLocked(false);
   };
 
   const purgeAllDataAndReset = () => {
@@ -1146,28 +868,20 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     resetToNewUser();
   };
 
-  const loadDemoData = () => {
-    localStorage.setItem('app-is-demo', 'true');
-    setIsDemoModeState(true);
-    localStorage.setItem('app-is-authenticated', 'true');
-    localStorage.setItem('app-user-profile', JSON.stringify(defaultUserProfile));
-    localStorage.setItem('app-family-members', JSON.stringify(defaultMembers));
-    localStorage.setItem('app-family-invites', JSON.stringify(defaultInvites));
-    localStorage.setItem('app-family-name', 'Семья Ивановых');
-    localStorage.setItem('app-active-member-id', 'member_head');
-    localStorage.setItem('app-expenses-list', JSON.stringify(allDemoExpenses));
-
-    setIsAuthenticatedState(true);
-    setUserProfile(defaultUserProfile);
-    setMembers(defaultMembers);
-    setInvites(defaultInvites);
-    setActiveMemberId('member_head');
-    setFamilyNameState('Семья Ивановых');
-  };
-
   const logout = () => {
-    setIsAuthenticatedState(false);
+    clearUserDataKeepGateway();
     localStorage.setItem('app-is-authenticated', 'false');
+    setIsAuthenticatedState(false);
+    setUserProfile(emptyUserProfile);
+    setMembers([]);
+    setInvites([]);
+    setActiveMemberId('');
+    setFamilyNameState('Моя семья');
+    setPinCodeState('');
+    setIsPinSetState(false);
+    setTwoFactorEnabledState(false);
+    setTotpSecretState('');
+    setIsLocked(false);
   };
 
   const activeMember: FamilyMember = members.find((m) => m.id === activeMemberId) || members[0] || {
@@ -1192,12 +906,9 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       value={{
         isAuthenticated,
         login,
-        loginWithGoogle,
-        loginAsMember,
         register,
         logout,
         resetToNewUser,
-        loadDemoData,
         userProfile,
         updateUserProfile,
         familyName,
@@ -1233,13 +944,14 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         showPinSetupModal,
         openPinSetup,
         closePinSetup,
-        isDemoMode,
-        setIsDemoMode,
         purgeAllDataAndReset,
         googleAccount,
         connectGoogleAccount,
         disconnectGoogleAccount,
         syncWithGoogleSheets,
+        pushExpense,
+        deleteExpenseRemote,
+        pushBiomarkers,
         appsScriptUrl,
         setAppsScriptUrl,
         googleSheetUrl,

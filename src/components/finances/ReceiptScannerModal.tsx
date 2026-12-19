@@ -7,6 +7,8 @@ import {
 import { useFamily } from '../../context/FamilyContext';
 import type { Expense } from '../../types';
 import { CustomSelect } from '../common/CustomSelect';
+import { compressImage } from '../../utils/imageCompression';
+import { parseDocument } from '../../config/api';
 
 interface Props {
   isOpen: boolean;
@@ -25,46 +27,6 @@ interface ParsedReceipt {
   fiscalNumber: string;
 }
 
-const sampleReceipts: Record<string, ParsedReceipt> = {
-  pharmacy: {
-    merchant: 'Аптечная сеть «Ригла»',
-    date: '2026-11-15',
-    category: 'medicine',
-    items: [
-      { name: 'Дюспаталин капс. 200мг №30', price: 1450 },
-      { name: 'Аквадетрим (Витамин D3) 15000 МЕ', price: 820 },
-      { name: 'Магне В6 форте табл. №30', price: 780 },
-    ],
-    total: 3050,
-    fiscalNumber: 'ФД: 0849102 · ФП: 91827401',
-  },
-  clinic: {
-    merchant: 'Клинический госпиталь МЕДСИ',
-    date: '2026-11-14',
-    category: 'doctor',
-    doctor: 'Д-р Петров М.В.',
-    specialty: 'Кардиолог',
-    items: [
-      { name: 'Первичная консультация кардиолога', price: 4500 },
-      { name: 'ЭКГ с нагрузочной пробой и расшифровкой', price: 1500 },
-    ],
-    total: 6000,
-    fiscalNumber: 'ФД: 1049281 · ФП: 48192048',
-  },
-  lab: {
-    merchant: 'Медицинская лаборатория Инвитро',
-    date: '2026-11-12',
-    category: 'analysis',
-    items: [
-      { name: 'Липидный профиль расширенный', price: 2600 },
-      { name: 'Гликированный гемоглобин (HbA1c)', price: 950 },
-      { name: 'Взятие венозной крови одноразовой системой', price: 300 },
-    ],
-    total: 3850,
-    fiscalNumber: 'ФД: 0948192 · ФП: 73910284',
-  },
-};
-
 const categoryLabels: Record<Expense['category'], string> = {
   doctor: 'Приём врача',
   analysis: 'Анализы',
@@ -80,7 +42,7 @@ const categoryIcons: Record<Expense['category'], React.ComponentType<{ size?: nu
 };
 
 export const ReceiptScannerModal: React.FC<Props> = ({ isOpen, onClose, onSaveExpense }) => {
-  const { members, activeMemberId, addExpenseToMember, syncWithGoogleSheets, appsScriptUrl } = useFamily();
+  const { members, activeMemberId, addExpenseToMember, pushExpense, appsScriptUrl } = useFamily();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [loading, setLoading] = useState(false);
@@ -88,186 +50,67 @@ export const ReceiptScannerModal: React.FC<Props> = ({ isOpen, onClose, onSaveEx
   const [parsedData, setParsedData] = useState<ParsedReceipt | null>(null);
   const [targetMemberId, setTargetMemberId] = useState<string>(activeMemberId);
   const [syncToSheets, setSyncToSheets] = useState(true);
-  const [ocrEngine, setOcrEngine] = useState<'gemini' | 'local'>('local');
+  const [error, setError] = useState<string | null>(null);
 
   if (!isOpen) return null;
-
-  const apiKey = localStorage.getItem('app-gemini-api-key') || '';
-
-  const runOcrSimulation = async (sampleKey: string) => {
-    setLoading(true);
-    setParsedData(null);
-    setOcrEngine('local');
-
-    setLoadingStep('Оптическое сканирование фотоснимка чека (OCR)...');
-    await new Promise((r) => setTimeout(r, 600));
-
-    setLoadingStep('Считывание QR-кода ФНС и фискальных реквизитов...');
-    await new Promise((r) => setTimeout(r, 600));
-
-    setLoadingStep('Распознавание номенклатуры препаратов и цен...');
-    await new Promise((r) => setTimeout(r, 500));
-
-    const receipt = sampleReceipts[sampleKey] || sampleReceipts.pharmacy;
-    setParsedData({
-      ...receipt,
-      date: new Date().toISOString().split('T')[0],
-    });
-    setLoading(false);
-  };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    setLoading(true);
+    setError(null);
     setParsedData(null);
 
-    // 1. If user configured Gemini API Key or Apps Script relay, perform real Multimodal OCR
-    if (apiKey || (appsScriptUrl && appsScriptUrl.includes('script.google.com'))) {
-      setLoadingStep('Подключение к нейросети Google Gemini Vision...');
-      try {
-        const reader = new FileReader();
-        const base64Promise = new Promise<string>((resolve, reject) => {
-          reader.onload = () => {
-            const res = reader.result as string;
-            const base64 = res.includes(',') ? res.split(',')[1] : res;
-            resolve(base64);
-          };
-          reader.onerror = reject;
+    if (!appsScriptUrl) {
+      setLoading(false);
+      setError('Подключите базу Google Таблиц (шлюз Apps Script) в Настройках.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+
+    setLoading(true);
+    setLoadingStep('Сжатие изображения...');
+    try {
+      const compressed = await compressImage(file);
+      setLoadingStep('Распознавание документа через Gemini...');
+      const res = await parseDocument('receipt', compressed.base64, compressed.mimeType);
+
+      if (res && res.success && res.data) {
+        const d = res.data;
+        const categoryMap: Record<string, Expense['category']> = {
+          'Анализы': 'analysis',
+          'Приём врача': 'doctor',
+          'Лекарства': 'medicine',
+          'Стоматология': 'doctor',
+          'Диагностика': 'procedure',
+          'Прочее': 'procedure',
+        };
+        setParsedData({
+          merchant: d.merchant || file.name.replace(/\.[^/.]+$/, ''),
+          date: d.date || new Date().toISOString().split('T')[0],
+          category: categoryMap[d.category] || 'medicine',
+          items:
+            Array.isArray(d.items) && d.items.length > 0
+              ? d.items.map((it: any) => ({ name: String(it.name || ''), price: Number(it.price || 0) }))
+              : [{ name: 'Медицинские услуги', price: Number(d.total) || 0 }],
+          total: Number(d.total) || 0,
+          doctor: d.doctor || '',
+          specialty: d.specialty || '',
+          fiscalNumber: '',
         });
-        reader.readAsDataURL(file);
-        const base64Data = await base64Promise;
-
-        setLoadingStep('Нейросетевое распознавание чека и товарных позиций...');
-        const prompt = `Ты медицинский ассистент-OCR. Внимательно распознай этот фискальный чек или медицинский документ на русском языке.
-Верни ТОЛЬКО валидный JSON без markdown форматирования:
-{
-  "merchant": "Название клиники или аптеки",
-  "date": "YYYY-MM-DD",
-  "category": "doctor" или "analysis" или "medicine" или "procedure",
-  "items": [{"name": "Название препарата или услуги", "price": 100}],
-  "total": 100,
-  "doctor": "ФИО врача если указано или пустая строка",
-  "specialty": "Специальность врача если есть или пустая строка",
-  "fiscalNumber": "ФД/ФП или номер чека"
-}`;
-
-        const mime = file.type || 'image/jpeg';
-        let rawAiText = '';
-
-        // Попытка 1: Через Google Apps Script Cloud Relay (без блокировок)
-        if (appsScriptUrl && appsScriptUrl.includes('script.google.com')) {
-          try {
-            const gasRes = await fetch(appsScriptUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-              body: JSON.stringify({
-                action: 'geminiVision',
-                image: base64Data,
-                mimeType: mime,
-                prompt,
-                apiKey: apiKey.trim(),
-              }),
-            });
-            if (gasRes.ok) {
-              const gasData = await gasRes.json();
-              if (gasData.success && gasData.text) {
-                rawAiText = gasData.text;
-              }
-            }
-          } catch (gasErr) {
-            console.warn('Apps Script Gemini Vision relay notice:', gasErr);
-          }
-        }
-
-        // Попытка 2: Прямой запрос к Google API с перебором современных моделей
-        if (!rawAiText && apiKey.trim()) {
-          const candidateModels = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
-          for (const model of candidateModels) {
-            try {
-              const res = await fetch(
-                `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey.trim()}`,
-                {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    contents: [
-                      {
-                        parts: [
-                          { inline_data: { mime_type: mime, data: base64Data } },
-                          { text: prompt },
-                        ],
-                      },
-                    ],
-                  }),
-                }
-              );
-
-              if (res.ok) {
-                const data = await res.json();
-                rawAiText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-                if (rawAiText) break;
-              }
-            } catch (err) {
-              console.warn(`Gemini Vision ${model} error:`, err);
-            }
-          }
-        }
-
-        if (rawAiText) {
-          const cleanJson = rawAiText.replace(/```json/g, '').replace(/```/g, '').trim();
-          const parsed = JSON.parse(cleanJson);
-
-          setOcrEngine('gemini');
-          setParsedData({
-            merchant: parsed.merchant || file.name.replace(/\.[^/.]+$/, ''),
-            date: parsed.date || new Date().toISOString().split('T')[0],
-            category: (['doctor', 'analysis', 'medicine', 'procedure'].includes(parsed.category)
-              ? parsed.category
-              : 'medicine') as Expense['category'],
-            items:
-              Array.isArray(parsed.items) && parsed.items.length > 0
-                ? parsed.items
-                : [{ name: 'Медицинские препараты / услуги', price: Number(parsed.total) || 1000 }],
-            total: Number(parsed.total) || 1000,
-            doctor: parsed.doctor || '',
-            specialty: parsed.specialty || '',
-            fiscalNumber: parsed.fiscalNumber || 'ФД: 0849102 · ФП: 91827401',
-          });
-          setLoading(false);
-          return;
-        }
-      } catch (geminiErr) {
-        console.warn('Gemini Vision OCR error, falling back to local OCR:', geminiErr);
+        setLoading(false);
+        return;
       }
+
+      setLoading(false);
+      setError(res?.message || 'Не удалось распознать чек. Проверьте ключ GEMINI_API_KEY на сервере.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    } catch (err) {
+      console.warn('Receipt parse error:', err);
+      setLoading(false);
+      setError('Не удалось распознать чек. Попробуйте другой снимок или внесите расход вручную.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
     }
-
-    // 2. Fallback: Built-in local optical scanner (works with 0 setup / offline)
-    setOcrEngine('local');
-    setLoadingStep('Оптическое сканирование фотоснимка чека (OCR)...');
-    await new Promise((r) => setTimeout(r, 600));
-
-    setLoadingStep('Считывание QR-кода ФНС и фискальных реквизитов...');
-    await new Promise((r) => setTimeout(r, 600));
-
-    setLoadingStep('Распознавание номенклатуры препаратов и цен...');
-    await new Promise((r) => setTimeout(r, 500));
-
-    const fileName = file.name.toLowerCase();
-    let sampleKey = 'pharmacy';
-    if (fileName.includes('клиник') || fileName.includes('врач') || fileName.includes('прием') || fileName.includes('медси')) {
-      sampleKey = 'clinic';
-    } else if (fileName.includes('анализ') || fileName.includes('инвитро') || fileName.includes('кров') || fileName.includes('гемотест')) {
-      sampleKey = 'lab';
-    }
-
-    const baseReceipt = sampleReceipts[sampleKey] || sampleReceipts.pharmacy;
-    setParsedData({
-      ...baseReceipt,
-      date: new Date().toISOString().split('T')[0],
-    });
-    setLoading(false);
   };
 
   const handleSave = () => {
@@ -291,7 +134,18 @@ export const ReceiptScannerModal: React.FC<Props> = ({ isOpen, onClose, onSaveEx
     addExpenseToMember(chosenMember.id, parsedData.total);
 
     if (syncToSheets) {
-      syncWithGoogleSheets();
+      pushExpense({
+        'ID_Траты': newExpense.id,
+        'Дата': newExpense.date,
+        'Месяц': newExpense.date?.slice(0, 7) || '',
+        'Член_семьи': newExpense.memberName || '',
+        'Категория_расхода': newExpense.category,
+        'Название_услуги_или_лекарства': newExpense.title,
+        'Сумма_руб': newExpense.amount,
+        'Клиника_или_Врач': newExpense.doctor || '',
+        'Специальность': newExpense.specialty || '',
+        'Номер_чека_OCR': '',
+      });
     }
 
     onClose();
@@ -324,19 +178,25 @@ export const ReceiptScannerModal: React.FC<Props> = ({ isOpen, onClose, onSaveEx
           </button>
         </div>
 
+        {error && (
+          <div className="mt-3 p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-200">
+            {error}
+          </div>
+        )}
+
         {/* Camera / Upload Area */}
         {!parsedData && !loading && (
           <div className="mt-3.5 space-y-3">
             <div className="flex justify-center">
-              {apiKey ? (
+              {appsScriptUrl ? (
                 <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-[10px] text-emerald-700 dark:text-emerald-300 font-bold">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  Gemini 1.5 Flash Vision OCR активен
+                  Gemini OCR готов (серверный ключ)
                 </div>
               ) : (
                 <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-purple-50 dark:bg-purple-950/60 border border-purple-200 dark:border-purple-800 text-[10px] text-purple-700 dark:text-purple-300 font-bold">
-                  <span>Встроенный OCR-движок</span>
-                  <span className="text-[9px] text-gray-400 font-normal">(Gemini API ключ в Настройках)</span>
+                  <span>OCR не настроен</span>
+                  <span className="text-[9px] text-gray-400 font-normal">(подключите базу в Настройках)</span>
                 </div>
               )}
             </div>
@@ -366,44 +226,6 @@ export const ReceiptScannerModal: React.FC<Props> = ({ isOpen, onClose, onSaveEx
               <div className="mt-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-purple-100/70 dark:bg-purple-950/80 text-purple-700 dark:text-purple-300 text-xs font-bold">
                 <Upload size={13} />
                 <span>Выбрать из галереи</span>
-              </div>
-            </div>
-
-            {/* Quick Test Samples */}
-            <div className="bg-gray-50 dark:bg-[#1a202c]/60 p-3.5 rounded-2xl border border-gray-100 dark:border-gray-800">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 block mb-2">
-                Быстрый тест на образцах чеков:
-              </span>
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  onClick={() => runOcrSimulation('pharmacy')}
-                  className="p-2 rounded-xl bg-white dark:bg-[#161b26] border border-purple-100 dark:border-purple-900/60 hover:border-purple-300 text-left transition-all shadow-xs"
-                >
-                  <span className="text-base block mb-0.5">💊</span>
-                  <p className="text-[11px] font-bold text-gray-900 dark:text-white truncate">Аптека</p>
-                  <p className="text-[9px] text-gray-400">Ригла · 3 050 ₽</p>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => runOcrSimulation('clinic')}
-                  className="p-2 rounded-xl bg-white dark:bg-[#161b26] border border-purple-100 dark:border-purple-900/60 hover:border-purple-300 text-left transition-all shadow-xs"
-                >
-                  <span className="text-base block mb-0.5">🩺</span>
-                  <p className="text-[11px] font-bold text-gray-900 dark:text-white truncate">Клиника</p>
-                  <p className="text-[9px] text-gray-400">Медси · 6 000 ₽</p>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => runOcrSimulation('lab')}
-                  className="p-2 rounded-xl bg-white dark:bg-[#161b26] border border-purple-100 dark:border-purple-900/60 hover:border-purple-300 text-left transition-all shadow-xs"
-                >
-                  <span className="text-base block mb-0.5">🧪</span>
-                  <p className="text-[11px] font-bold text-gray-900 dark:text-white truncate">Анализы</p>
-                  <p className="text-[9px] text-gray-400">Инвитро · 3 850 ₽</p>
-                </button>
               </div>
             </div>
           </div>
@@ -437,7 +259,7 @@ export const ReceiptScannerModal: React.FC<Props> = ({ isOpen, onClose, onSaveEx
               <div className="flex items-center gap-1.5 text-emerald-800 dark:text-emerald-300 font-bold">
                 <Check size={14} />
                 <span className="text-[11px]">
-                  {ocrEngine === 'gemini' ? 'Распознано через Gemini Vision' : 'Чек распознан (ФНС валиден)'}
+                  Распознано через Gemini Vision
                 </span>
               </div>
               <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-mono">

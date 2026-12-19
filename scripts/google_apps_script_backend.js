@@ -106,7 +106,7 @@ function authorizeAllPermissions() {
   Logger.log('--- Запуск первичной авторизации всех разрешений ---');
 
   // 1. Авторизация MailApp (отправка писем с кодами)
-  var userEmail = Session.getActiveUser().getEmail() || 'yamayev2010@yandex.ru';
+  var userEmail = Session.getActiveUser().getEmail() || '';
   Logger.log('1. MailApp проверен для: ' + userEmail);
 
   // 2. Авторизация UrlFetchApp (вызовы Gemini API для ИИ-Врача и OCR)
@@ -189,9 +189,11 @@ function getOrCreateSheet(ss, name, headers) {
 }
 
 function initializeAllSheets(ss) {
+  // getOrCreateSheet only appends headers when a sheet does NOT yet exist,
+  // so existing user data is never overwritten on subsequent runs.
   getOrCreateSheet(ss, SHEET_NAMES.USERS, [
     'ID_Пользователя', 'Персональный_ID', 'Фамилия', 'Имя', 'Отчество', 'Роль_в_семье',
-    'Email', 'Год_рождения', 'Пол', 'Рост_см', 'Вес_кг', 'ИМТ', 'Группа_крови', 'Полис_ОМС', 'Дата_регистрации', 'Пароль'
+    'Email', 'Год_рождения', 'Пол', 'Рост_см', 'Вес_кг', 'ИМТ', 'Группа_крови', 'Полис_ОМС', 'Дата_регистрации', 'Пароль_Hash', 'TOTP_Secret'
   ]);
   getOrCreateSheet(ss, SHEET_NAMES.CODES, [
     'Email', 'Код', 'Создан', 'Истекает', 'Статус', 'Назначение'
@@ -199,6 +201,9 @@ function initializeAllSheets(ss) {
   getOrCreateSheet(ss, SHEET_NAMES.EXPENSES, [
     'ID_Траты', 'Дата', 'Месяц', 'Персональный_ID', 'Член_семьи', 'Категория_расхода',
     'Название_услуги_или_лекарства', 'Сумма_руб', 'Клиника_или_Врач', 'Специальность', 'Номер_чека_OCR'
+  ]);
+  getOrCreateSheet(ss, 'Позиции_Чека', [
+    'ID_Позиции', 'ID_Траты', 'Персональный_ID', 'Название', 'Цена', 'Количество'
   ]);
   getOrCreateSheet(ss, SHEET_NAMES.BIOMARKERS, [
     'ID_Записи', 'Дата_анализа', 'Персональный_ID', 'Пациент', 'Категория', 'Биомаркер',
@@ -209,6 +214,9 @@ function initializeAllSheets(ss) {
   ]);
   getOrCreateSheet(ss, SHEET_NAMES.INVITES, [
     'ID', 'Кому_ID', 'От_Кого_ID', 'Роль', 'Статус', 'Дата'
+  ]);
+  getOrCreateSheet(ss, 'Логи_API', [
+    'Дата_и_Время', 'Action', 'Email', 'IP', 'Статус'
   ]);
   getOrCreateSheet(ss, 'ИИ_Врач_Чат', [
     'Email', 'Timestamp', 'Role', 'Message', 'Model', 'PatientContext'
@@ -238,6 +246,233 @@ function appendRecordToSheet(sheet, record) {
     return '';
   });
   sheet.appendRow(row);
+}
+
+function getHeaderIndex(data, names) {
+  if (!data || data.length === 0 || !data[0]) return -1;
+  var headers = data[0].map(function (h) { return h ? h.toString().trim().replace(/^\ufeff/, '').toLowerCase() : ''; });
+  for (var n = 0; n < names.length; n++) {
+    var idx = headers.indexOf(names[n].toLowerCase());
+    if (idx !== -1) return idx;
+  }
+  return -1;
+}
+
+function safeUserRecord(record) {
+  var out = {};
+  for (var k in record) {
+    var kl = k.toLowerCase();
+    if (kl === 'пароль' || kl === 'пароль_hash' || kl === 'password' || kl === 'totp_secret' || kl === 'totp') continue;
+    out[k] = record[k];
+  }
+  return out;
+}
+
+function generateUniquePersonalId(usersSheet) {
+  var data = usersSheet.getDataRange().getValues();
+  var ids = {};
+  var pidIdx = getHeaderIndex(data, ['персональный_id']);
+  if (pidIdx === -1) pidIdx = 1;
+  for (var i = 1; i < data.length; i++) {
+    var v = (data[i][pidIdx] || '').toString();
+    if (v) ids[v.toUpperCase()] = true;
+  }
+  var pid;
+  do {
+    pid = 'MED-' + Math.floor(1000 + Math.random() * 9000);
+  } while (ids[pid]);
+  return pid;
+}
+
+function logApi(action, email, status) {
+  try {
+    var ss = getSpreadsheet();
+    var sheet = ss.getSheetByName('Логи_API');
+    if (!sheet) {
+      sheet = ss.insertSheet('Логи_API');
+      sheet.appendRow(['Дата_и_Время', 'Action', 'Email', 'IP', 'Статус']);
+    }
+    sheet.appendRow([new Date().toISOString(), action, email || '', '', status || 'OK']);
+  } catch (e) {
+    Logger.log('logApi notice: ' + e);
+  }
+}
+
+function handleRegisterUser(ss, payload) {
+  var email = (payload.email || '').trim().toLowerCase();
+  var passwordHash = payload.passwordHash || '';
+  if (!email || email.indexOf('@') === -1 || !passwordHash) {
+    return jsonResponse({ success: false, error: 'INVALID_INPUT', message: 'Требуются корректный email и хэш пароля.' });
+  }
+
+  var usersSheet = resolveSheet(ss, 'users');
+  var data = usersSheet.getDataRange().getValues();
+  var emailIdx = getHeaderIndex(data, ['email']);
+
+  if (emailIdx !== -1) {
+    for (var i = 1; i < data.length; i++) {
+      var cur = (data[i][emailIdx] || '').toString().toLowerCase().trim();
+      if (cur === email) {
+        return jsonResponse({ success: false, error: 'USER_ALREADY_EXISTS', message: 'Пользователь с таким email уже зарегистрирован.' });
+      }
+    }
+  }
+
+  var personalId = generateUniquePersonalId(usersSheet);
+  var record = {};
+  record['ID_Пользователя'] = payload.id || ('user_' + new Date().getTime());
+  record['Персональный_ID'] = personalId;
+  record['Фамилия'] = payload.lastName || '';
+  record['Имя'] = payload.firstName || '';
+  record['Отчество'] = payload.middleName || '';
+  record['Роль_в_семье'] = payload.familyRole || 'Глава семьи';
+  record['Email'] = email;
+  record['Год_рождения'] = payload.birthYear || 1995;
+  record['Пол'] = payload.gender === 'female' ? 'Женский' : 'Мужской';
+  record['Рост_см'] = payload.height || 175;
+  record['Вес_кг'] = payload.weight || 70;
+  record['ИМТ'] = payload.bmi || 22.9;
+  record['Группа_крови'] = payload.bloodType || 'A(II) Rh+';
+  record['Полис_ОМС'] = payload.policyOMS || '';
+  record['Дата_регистрации'] = new Date().toISOString();
+  record['Пароль_Hash'] = passwordHash;
+  record['TOTP_Secret'] = '';
+  appendRecordToSheet(usersSheet, record);
+
+  return jsonResponse({ success: true, personalId: personalId, user: safeUserRecord(record) });
+}
+
+function handleLoginUser(ss, payload) {
+  var email = (payload.email || '').trim().toLowerCase();
+  var passwordHash = payload.passwordHash || '';
+  if (!email || !passwordHash) {
+    return jsonResponse({ success: false, error: 'INVALID_INPUT', message: 'Требуются email и хэш пароля.' });
+  }
+
+  var usersSheet = resolveSheet(ss, 'users');
+  var data = usersSheet.getDataRange().getValues();
+  if (data.length <= 1) {
+    return jsonResponse({ success: false, error: 'USER_NOT_FOUND', message: 'Пользователь не найден.' });
+  }
+
+  var emailIdx = getHeaderIndex(data, ['email']);
+  var hashIdx = getHeaderIndex(data, ['пароль_hash', 'пароль', 'password']);
+  var totpIdx = getHeaderIndex(data, ['totp_secret', 'totp']);
+  if (emailIdx === -1 || hashIdx === -1) {
+    return jsonResponse({ success: false, error: 'SCHEMA_ERROR', message: 'Не найдены колонки Email / Пароль_Hash.' });
+  }
+
+  for (var i = 1; i < data.length; i++) {
+    var rowEmail = (data[i][emailIdx] || '').toString().toLowerCase().trim();
+    if (rowEmail === email) {
+      var storedHash = (data[i][hashIdx] || '').toString();
+      if (storedHash !== passwordHash) {
+        logApi('loginUser', email, 'INVALID_PASSWORD');
+        return jsonResponse({ success: false, error: 'INVALID_PASSWORD', message: 'Неверный email или пароль.' });
+      }
+      var rec = {};
+      for (var c = 0; c < data[0].length; c++) {
+        var hn = data[0][c] ? data[0][c].toString().trim().replace(/^\ufeff/, '') : '';
+        rec[hn] = data[i][c];
+      }
+      var safe = safeUserRecord(rec);
+      safe.twoFactorEnabled = totpIdx !== -1 && (data[i][totpIdx] || '').toString().trim() !== '';
+      logApi('loginUser', email, 'OK');
+      return jsonResponse({ success: true, user: safe });
+    }
+  }
+
+  return jsonResponse({ success: false, error: 'USER_NOT_FOUND', message: 'Пользователь не найден.' });
+}
+
+function updatePasswordHash(ss, email, hash) {
+  var usersSheet = resolveSheet(ss, 'users');
+  var data = usersSheet.getDataRange().getValues();
+  if (data.length <= 1) return jsonResponse({ success: false, error: 'USER_NOT_FOUND', message: 'Пользователь не найден.' });
+
+  var emailIdx = getHeaderIndex(data, ['email']);
+  var hashIdx = getHeaderIndex(data, ['пароль_hash', 'пароль', 'password']);
+  if (emailIdx === -1) return jsonResponse({ success: false, error: 'USER_NOT_FOUND', message: 'Пользователь не найден.' });
+
+  if (hashIdx === -1) {
+    usersSheet.getRange(1, usersSheet.getLastColumn() + 1).setValue('Пароль_Hash');
+    data = usersSheet.getDataRange().getValues();
+    hashIdx = getHeaderIndex(data, ['пароль_hash', 'пароль', 'password']);
+  }
+
+  for (var i = 1; i < data.length; i++) {
+    if ((data[i][emailIdx] || '').toString().toLowerCase().trim() === email) {
+      usersSheet.getRange(i + 1, hashIdx + 1).setValue(hash);
+      return jsonResponse({ success: true, message: 'Пароль обновлён.' });
+    }
+  }
+  return jsonResponse({ success: false, error: 'USER_NOT_FOUND', message: 'Пользователь не найден.' });
+}
+
+function handleVerifyCodeAndResetPassword(ss, payload) {
+  var email = (payload.email || '').trim().toLowerCase();
+  var code = (payload.code || '').trim();
+  var newPasswordHash = payload.newPasswordHash || '';
+  if (!email || !code || !newPasswordHash) {
+    return jsonResponse({ success: false, error: 'INVALID_INPUT', message: 'Требуются email, код и хэш нового пароля.' });
+  }
+
+  var codesSheet = resolveSheet(ss, 'codes');
+  var data = codesSheet.getDataRange().getValues();
+  var emailIdx = getHeaderIndex(data, ['email']);
+  var codeIdx = getHeaderIndex(data, ['код']);
+  var statusIdx = getHeaderIndex(data, ['статус']);
+  var expiresIdx = getHeaderIndex(data, ['истекает']);
+
+  var now = new Date();
+  for (var i = data.length - 1; i >= 1; i--) {
+    var rEmail = emailIdx !== -1 ? (data[i][emailIdx] || '').toString().toLowerCase().trim() : '';
+    var rCode = codeIdx !== -1 ? (data[i][codeIdx] || '').toString().trim() : '';
+    var rStatus = statusIdx !== -1 ? (data[i][statusIdx] || '').toString().trim() : '';
+    if (rEmail === email && rCode === code && rStatus === 'ACTIVE') {
+      var expDate = expiresIdx !== -1 ? new Date(data[i][expiresIdx]) : new Date(0);
+      if (now.getTime() > expDate.getTime()) {
+        if (statusIdx !== -1) codesSheet.getRange(i + 1, statusIdx + 1).setValue('EXPIRED');
+        return jsonResponse({ success: false, error: 'CODE_EXPIRED', message: 'Код истёк. Запросите новый код.' });
+      }
+      if (statusIdx !== -1) codesSheet.getRange(i + 1, statusIdx + 1).setValue('USED');
+      return updatePasswordHash(ss, email, newPasswordHash);
+    }
+  }
+
+  return jsonResponse({ success: false, error: 'INVALID_CODE', message: 'Неверный код подтверждения.' });
+}
+
+function handleVerifyCode(ss, payload) {
+  var email = (payload.email || '').trim().toLowerCase();
+  var code = (payload.code || '').trim();
+  if (!email || !code) {
+    return jsonResponse({ success: false, error: 'INVALID_INPUT', message: 'Требуются email и код.' });
+  }
+
+  var codesSheet = resolveSheet(ss, 'codes');
+  var data = codesSheet.getDataRange().getValues();
+  var emailIdx = getHeaderIndex(data, ['email']);
+  var codeIdx = getHeaderIndex(data, ['код']);
+  var statusIdx = getHeaderIndex(data, ['статус']);
+  var expiresIdx = getHeaderIndex(data, ['истекает']);
+
+  var now = new Date();
+  for (var i = data.length - 1; i >= 1; i--) {
+    var rEmail = emailIdx !== -1 ? (data[i][emailIdx] || '').toString().toLowerCase().trim() : '';
+    var rCode = codeIdx !== -1 ? (data[i][codeIdx] || '').toString().trim() : '';
+    var rStatus = statusIdx !== -1 ? (data[i][statusIdx] || '').toString().trim() : '';
+    if (rEmail === email && rCode === code && rStatus === 'ACTIVE') {
+      var expDate = expiresIdx !== -1 ? new Date(data[i][expiresIdx]) : new Date(0);
+      if (now.getTime() > expDate.getTime()) {
+        if (statusIdx !== -1) codesSheet.getRange(i + 1, statusIdx + 1).setValue('EXPIRED');
+        return jsonResponse({ success: false, error: 'CODE_EXPIRED', message: 'Код истёк.' });
+      }
+      if (statusIdx !== -1) codesSheet.getRange(i + 1, statusIdx + 1).setValue('USED');
+      return jsonResponse({ success: true, message: 'Код подтверждён.' });
+    }
+  }
+  return jsonResponse({ success: false, error: 'INVALID_CODE', message: 'Неверный код.' });
 }
 
 function doGet(e) {
@@ -343,70 +578,65 @@ function doGet(e) {
       }
     }
 
-    // 1. Отправка 6-значного кода на Email (регистрация или сброс пароля)
-    if (action === 'sendVerificationCode' && email) {
-      var code = (e && e.parameter && e.parameter.code) || '';
-      var name = (e && e.parameter && e.parameter.name) || '';
-      var purpose = (e && e.parameter && e.parameter.purpose) || 'register';
-      return handleSendVerificationCode(ss, email, code, name, purpose);
-    }
-
-    // 1.5. Отправка кода для сброса пароля
-    if (action === 'sendPasswordResetCode' && email) {
-      var resetCode = (e && e.parameter && e.parameter.code) || '';
-      return handleSendVerificationCode(ss, email, resetCode, '', 'reset_password');
-    }
-
-    // 2. Проверка существования пользователя
+    // 1. Проверка существования пользователя (без пароля и секретов)
     if (action === 'checkUser' && email) {
       var userSheet = resolveSheet(ss, 'users');
       var data = userSheet.getDataRange().getValues();
-      var headers = data[0].map(function(h) { return h ? h.toString().trim().replace(/^\ufeff/, '').toLowerCase() : ''; });
-      var emailIndex = headers.indexOf('email');
+      var emailIndex = getHeaderIndex(data, ['email']);
       if (emailIndex === -1) emailIndex = 6;
 
       var exists = false;
-      var userData = null;
-
+      var safeUser = null;
       for (var i = 1; i < data.length; i++) {
         var rowEmail = (data[i][emailIndex] || '').toString().toLowerCase().trim();
         if (rowEmail === email.trim().toLowerCase()) {
           exists = true;
-          userData = {};
-          for (var c = 0; c < headers.length; c++) {
-            userData[data[0][c].toString().trim().replace(/^\ufeff/, '')] = data[i][c];
+          var rec = {};
+          for (var c = 0; c < data[0].length; c++) {
+            var hn = data[0][c] ? data[0][c].toString().trim().replace(/^\ufeff/, '') : '';
+            rec[hn] = data[i][c];
           }
+          safeUser = safeUserRecord(rec);
           break;
         }
       }
-      return jsonResponse({ success: true, exists: exists, user: userData });
+      return jsonResponse({ success: true, exists: exists, user: safeUser });
     }
 
-    // 2.5. Удаление пользователя для очистки базы и повторной регистрации
-    if (action === 'deleteUser' && email) {
-      return handleDeleteUser(ss, email);
+    // 2. Безопасное чтение ТОЛЬКО разрешённых таблиц с обязательным familyId
+    var tableParam = (e && e.parameter && e.parameter.table) || '';
+    var familyId = (e && e.parameter && e.parameter.familyId) || '';
+    var allowedTables = ['expenses', 'biomarkers', 'scores', 'invites'];
+    if (tableParam === 'users' || tableParam === 'codes' || allowedTables.indexOf(tableParam) === -1) {
+      return jsonResponse({ success: false, error: 'FORBIDDEN', message: 'Доступ к этой таблице закрыт.' });
+    }
+    if (!familyId) {
+      return jsonResponse({ success: true, count: 0, data: [], filtered: true });
     }
 
-    // 3. Получение данных по таблицам
-    var tableParam = (e && e.parameter && e.parameter.table) || 'users';
     var sheet = resolveSheet(ss, tableParam);
     var sheetData = sheet.getDataRange().getValues();
     if (sheetData.length <= 1) {
-      return jsonResponse({ success: true, count: 0, data: [] });
+      return jsonResponse({ success: true, count: 0, data: [], filtered: true });
     }
 
     var colHeaders = sheetData[0];
+    var pidIdx = getHeaderIndex(sheetData, ['персональный_id']);
     var dataRows = sheetData.slice(1);
-    var result = dataRows.map(function(row) {
+    var result = [];
+    for (var r = 0; r < dataRows.length; r++) {
+      var row = dataRows[r];
+      var rowPid = pidIdx !== -1 ? (row[pidIdx] || '').toString() : '';
+      if (rowPid !== familyId) continue;
       var item = {};
-      colHeaders.forEach(function(h, idx) {
+      colHeaders.forEach(function (h, idx) {
         var cleanH = h ? h.toString().trim().replace(/^\ufeff/, '') : '';
         item[cleanH] = row[idx];
       });
-      return item;
-    });
+      result.push(item);
+    }
 
-    return jsonResponse({ success: true, count: result.length, data: result });
+    return jsonResponse({ success: true, count: result.length, data: result, filtered: true });
   } catch (err) {
     return jsonResponse({ success: false, error: err.toString() });
   }
@@ -446,8 +676,8 @@ function handleSendVerificationCode(ss, targetEmail, otpCode, userName, purpose)
     });
   }
 
-  // Генерация / использование кода
-  var code = otpCode || Math.floor(100000 + Math.random() * 900000).toString();
+  // Генерация кода ТОЛЬКО на сервере (клиентский код игнорируется)
+  var code = Math.floor(100000 + Math.random() * 900000).toString();
   var now = new Date();
   var expiresAt = new Date(now.getTime() + 10 * 60 * 1000);
 
@@ -599,6 +829,237 @@ function handleDeleteUser(ss, targetEmail) {
   });
 }
 
+function readSheetFamily(sheet, familyId) {
+  var data = sheet.getDataRange().getValues();
+  if (data.length <= 1) return [];
+  var pidIdx = getHeaderIndex(data, ['персональный_id']);
+  var colHeaders = data[0];
+  var result = [];
+  for (var r = 1; r < data.length; r++) {
+    var row = data[r];
+    if (pidIdx !== -1 && (row[pidIdx] || '').toString() !== familyId) continue;
+    var item = {};
+    colHeaders.forEach(function (h, idx) {
+      var cleanH = h ? h.toString().trim().replace(/^\ufeff/, '') : '';
+      item[cleanH] = row[idx];
+    });
+    result.push(item);
+  }
+  return result;
+}
+
+function readFamilyTable(ss, key, familyId) {
+  return readSheetFamily(resolveSheet(ss, key), familyId);
+}
+
+function upsertById(sheet, record, idField) {
+  if (!record || typeof record !== 'object') return { updated: false, appended: false };
+  var data = sheet.getDataRange().getValues();
+  var idIdx = getHeaderIndex(data, [idField]);
+  var idValue = String(record[idField] || '');
+  if (!idValue || idIdx === -1) {
+    appendRecordToSheet(sheet, record);
+    return { updated: false, appended: true };
+  }
+
+  var foundRow = -1;
+  for (var i = 1; i < data.length; i++) {
+    if ((data[i][idIdx] || '').toString() === idValue) { foundRow = i; break; }
+  }
+
+  if (foundRow === -1) {
+    appendRecordToSheet(sheet, record);
+    return { updated: false, appended: true };
+  }
+
+  var headers = data[0];
+  for (var c = 0; c < headers.length; c++) {
+    var cleanHeader = headers[c] ? headers[c].toString().trim().replace(/^\ufeff/, '') : '';
+    if (cleanHeader === '') continue;
+    if (record[cleanHeader] !== undefined) {
+      sheet.getRange(foundRow + 1, c + 1).setValue(record[cleanHeader]);
+    } else {
+      for (var k in record) {
+        if (k.replace(/^\ufeff/, '').toLowerCase() === cleanHeader.toLowerCase()) {
+          sheet.getRange(foundRow + 1, c + 1).setValue(record[k]);
+          break;
+        }
+      }
+    }
+  }
+  return { updated: true, appended: false };
+}
+
+function deleteById(sheet, idField, idValue) {
+  var data = sheet.getDataRange().getValues();
+  var idIdx = getHeaderIndex(data, [idField]);
+  if (idIdx === -1) return 0;
+  var deleted = 0;
+  for (var i = data.length - 1; i >= 1; i--) {
+    if ((data[i][idIdx] || '').toString() === String(idValue)) {
+      sheet.deleteRow(i + 1);
+      deleted++;
+    }
+  }
+  return deleted;
+}
+
+function handleSyncExpense(ss, payload) {
+  var record = payload.data || {};
+  var familyId = payload.familyId || record['Персональный_ID'] || '';
+  if (!familyId) return jsonResponse({ success: false, error: 'FAMILY_REQUIRED', message: 'familyId обязателен.' });
+
+  record['Персональный_ID'] = familyId;
+  if (!record['ID_Траты']) record['ID_Траты'] = payload.id || Utilities.getUuid();
+
+  var sheet = resolveSheet(ss, 'expenses');
+  var res = upsertById(sheet, record, 'ID_Траты');
+  logApi('syncExpense', familyId, res.updated ? 'UPDATED' : 'APPENDED');
+  return jsonResponse({ success: true, id: record['ID_Траты'], updated: res.updated });
+}
+
+function handleDeleteExpense(ss, payload) {
+  var familyId = payload.familyId || '';
+  var id = payload.id || '';
+  if (!familyId || !id) return jsonResponse({ success: false, error: 'INVALID_INPUT', message: 'Требуются familyId и id.' });
+
+  var sheet = resolveSheet(ss, 'expenses');
+  var deleted = deleteById(sheet, 'ID_Траты', id);
+
+  var posSheet = ss.getSheetByName('Позиции_Чека');
+  if (posSheet) deleteById(posSheet, 'ID_Траты', id);
+
+  logApi('deleteExpense', familyId, 'OK');
+  return jsonResponse({ success: true, deleted: deleted });
+}
+
+function handleSyncBiomarkers(ss, payload) {
+  var familyId = payload.familyId || '';
+  if (!familyId) return jsonResponse({ success: false, error: 'FAMILY_REQUIRED', message: 'familyId обязателен.' });
+
+  var items = payload.items || (payload.data ? [payload.data] : []);
+  if (!items.length) return jsonResponse({ success: false, error: 'INVALID_INPUT', message: 'Нет данных биомаркеров.' });
+
+  var sheet = resolveSheet(ss, 'biomarkers');
+  var count = 0;
+  for (var i = 0; i < items.length; i++) {
+    var rec = items[i] || {};
+    rec['Персональный_ID'] = familyId;
+    if (!rec['ID_Записи']) rec['ID_Записи'] = Utilities.getUuid();
+    upsertById(sheet, rec, 'ID_Записи');
+    count++;
+  }
+  logApi('syncBiomarkers', familyId, 'OK');
+  return jsonResponse({ success: true, count: count });
+}
+
+function handlePullAll(ss, payload) {
+  var familyId = payload.familyId || '';
+  if (!familyId) return jsonResponse({ success: false, error: 'FAMILY_REQUIRED', message: 'familyId обязателен.' });
+
+  var expenses = readFamilyTable(ss, 'expenses', familyId);
+  var biomarkers = readFamilyTable(ss, 'biomarkers', familyId);
+  var scores = readFamilyTable(ss, 'scores', familyId);
+  var invites = readFamilyTable(ss, 'invites', familyId);
+
+  var positions = [];
+  var posSheet = ss.getSheetByName('Позиции_Чека');
+  if (posSheet) positions = readSheetFamily(posSheet, familyId);
+
+  logApi('pullAll', familyId, 'OK');
+  return jsonResponse({
+    success: true,
+    familyId: familyId,
+    expenses: expenses,
+    biomarkers: biomarkers,
+    scores: scores,
+    invites: invites,
+    positions: positions
+  });
+}
+
+function buildParsePrompt(mode) {
+  if (mode === 'analysis') {
+    return 'Ты медицинский OCR-ассистент. Распознай бланк лабораторных анализов и верни ТОЛЬКО валидный JSON без markdown. ' +
+      'Схема: {"date":"YYYY-MM-DD","laboratory":"название лаборатории","biomarkers":[{"name":"название","value":число,"unit":"ед. изм.","refMin":число,"refMax":число,"status":"normal|low|high"}]}. ' +
+      'status вычисляй из сравнения value с refMin/refMax. Если поле неизвестно, используй null или пустую строку.';
+  }
+  return 'Ты медицинский OCR-ассистент. Распознай чек/счёт и верни ТОЛЬКО валидный JSON без markdown. ' +
+    'Схема: {"merchant":"клиника/аптека","date":"YYYY-MM-DD","total":число,"category":"Анализы|Приём врача|Лекарства|Стоматология|Диагностика|Прочее",' +
+    '"doctor":"ФИО врача или пусто","specialty":"специальность или пусто","items":[{"name":"название","price":число,"quantity":число}]}.';
+}
+
+function handleParseDocument(payload) {
+  var apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    return jsonResponse({ success: false, error: 'GEMINI_KEY_MISSING', message: 'GEMINI_API_KEY не задан в свойствах скрипта.' });
+  }
+
+  var mode = payload.mode === 'analysis' ? 'analysis' : 'receipt';
+  var imageBase64 = payload.image || payload.base64 || '';
+  var mimeType = payload.mimeType || 'image/jpeg';
+  if (!imageBase64) {
+    return jsonResponse({ success: false, error: 'NO_IMAGE', message: 'Не передано изображение/документ.' });
+  }
+
+  var prompt = buildParsePrompt(mode);
+  var models = ['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen'];
+  var start = new Date().getTime();
+  var lastError = '';
+
+  for (var m = 0; m < models.length; m++) {
+    var modelName = models[m];
+    var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':generateContent?key=' + apiKey;
+    var body = {
+      contents: [
+        {
+          parts: [
+            { inline_data: { mime_type: mimeType, data: imageBase64 } },
+            { text: prompt }
+          ]
+        }
+      ],
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingBudget: 0 }
+      }
+    };
+
+    try {
+      var res = UrlFetchApp.fetch(url, { method: 'post', contentType: 'application/json', payload: JSON.stringify(body), muteHttpExceptions: true });
+      var code = res.getResponseCode();
+      var text = res.getContentText();
+      if (code >= 200 && code < 300) {
+        var parsed = JSON.parse(text);
+        var jsonText = '';
+        var parts = parsed && parsed.candidates && parsed.candidates[0] && parsed.candidates[0].content && parsed.candidates[0].content.parts;
+        if (parts) {
+          for (var p = 0; p < parts.length; p++) {
+            if (parts[p].text) jsonText += parts[p].text;
+          }
+        }
+        var data = jsonText ? JSON.parse(jsonText) : {};
+        logApi('parseDocument', mode + ':' + modelName, 'OK');
+        return jsonResponse({ success: true, mode: mode, model: modelName, elapsedMs: new Date().getTime() - start, data: data });
+      } else {
+        lastError = 'HTTP ' + code + ': ' + text.substring(0, 300);
+        if (code === 503 || code === 429) {
+          Utilities.sleep(1000);
+          continue;
+        }
+        break;
+      }
+    } catch (err) {
+      lastError = err.toString();
+      break;
+    }
+  }
+
+  logApi('parseDocument', mode, 'FAILED');
+  return jsonResponse({ success: false, error: 'PARSE_FAILED', message: lastError });
+}
+
 function doPost(e) {
   try {
     var ss = getSpreadsheet();
@@ -611,36 +1072,58 @@ function doPost(e) {
     var payload = JSON.parse(e.postData.contents);
     var action = payload.action || 'sync';
 
-    // 1. ОТПРАВКА 6-ЗНАЧНОГО КОДА НА EMAIL ЧЕРЕЗ MailApp
+    // 1. ОТПРАВКА 6-ЗНАЧНОГО КОДА (генерация и отправка на сервере)
     if (action === 'sendVerificationCode' || action === 'sendPasswordResetCode' || action === 'sendPinResetCode') {
       var targetEmail = (payload.email || '').trim().toLowerCase();
-      var otpCode = payload.code || '';
       var userName = payload.name || '';
       var purpose = payload.purpose || (action === 'sendPinResetCode' ? 'pin_reset' : action === 'sendPasswordResetCode' ? 'reset_password' : 'register');
-      return handleSendVerificationCode(ss, targetEmail, otpCode, userName, purpose);
+      return handleSendVerificationCode(ss, targetEmail, '', userName, purpose);
     }
 
-    // 2. СБРОС И ОБНОВЛЕНИЕ ПАРОЛЯ
+    // 2. РЕГИСТРАЦИЯ (проверка дубликата email, уникальный Персональный_ID, хэш пароля)
+    if (action === 'registerUser') {
+      return handleRegisterUser(ss, payload);
+    }
+
+    // 2.5. ВХОД (проверка email и хэша пароля на сервере)
+    if (action === 'loginUser') {
+      return handleLoginUser(ss, payload);
+    }
+
+    // 2.6. ПРОВЕРКА OTP КОДА И СБРОС ПАРОЛЯ (хэш нового пароля)
+    if (action === 'verifyCodeAndResetPassword') {
+      return handleVerifyCodeAndResetPassword(ss, payload);
+    }
+
+    // 2.7. УНИВЕРСАЛЬНАЯ ПРОВЕРКА OTP КОДА (например, для сброса PIN)
+    if (action === 'verifyCode') {
+      return handleVerifyCode(ss, payload);
+    }
+
+    // 3. ДВУСТОРОННЯЯ СИНХРОНИЗАЦИЯ (строго по familyId)
+    if (action === 'syncExpense') {
+      return handleSyncExpense(ss, payload);
+    }
+    if (action === 'deleteExpense') {
+      return handleDeleteExpense(ss, payload);
+    }
+    if (action === 'syncBiomarkers') {
+      return handleSyncBiomarkers(ss, payload);
+    }
+    if (action === 'pullAll') {
+      return handlePullAll(ss, payload);
+    }
+
+    // 3.5. РАСПОЗНАВАНИЕ ЧЕКОВ И БЛАНКОВ АНАЛИЗОВ ЧЕРЕЗ GEMINI
+    if (action === 'parseDocument' || action === 'recognizeGemini') {
+      return handleParseDocument(payload);
+    }
+
+    // 3. СБРОС ПАРОЛЯ (legacy, без OTP — для совместимости со старыми клиентами)
     if (action === 'resetPassword' || action === 'updatePassword') {
       var resetEmail = (payload.email || '').trim().toLowerCase();
       var newPass = payload.newPassword || payload.password || '';
       return handleResetPassword(ss, resetEmail, newPass);
-    }
-
-    // 3. ВЕРИФИКАЦИЯ КОДА И СОХРАНЕНИЕ ПОЛЬЗОВАТЕЛЯ
-    if (action === 'verifyAndRegister') {
-      var verifyEmail = (payload.email || '').trim().toLowerCase();
-      var code = (payload.code || '').trim();
-      var recordData = payload.data || payload.profile || {};
-
-      var uSheet = resolveSheet(ss, 'users');
-      appendRecordToSheet(uSheet, recordData);
-
-      return jsonResponse({
-        success: true,
-        message: 'Пользователь успешно сохранен в базе данных',
-        user: recordData
-      });
     }
 
     // 4. УДАЛЕНИЕ ПОЛЬЗОВАТЕЛЯ ДЛЯ ОЧИСТКИ И ПЕРЕРЕГИСТРАЦИИ

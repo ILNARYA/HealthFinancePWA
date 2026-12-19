@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { ShieldCheck, X, Copy, Check, KeyRound, Loader2 } from 'lucide-react';
 import { useFamily } from '../../context/FamilyContext';
-import { generateTOTPQRCodeUrl, verifyTOTPCode } from '../../utils/totp';
+import { generateTOTPQRCodeUrl, verifyTOTPCode, generateBase32Secret } from '../../utils/totp';
 
 interface Props {
   isOpen: boolean;
@@ -9,7 +9,7 @@ interface Props {
 }
 
 export const TwoFactorAuthModal: React.FC<Props> = ({ isOpen, onClose }) => {
-  const { twoFactorEnabled, setTwoFactorEnabled, totpSecret, userProfile } = useFamily();
+  const { twoFactorEnabled, setTwoFactorEnabled, userProfile } = useFamily();
   const [code, setCode] = useState('');
   const [copied, setCopied] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -17,6 +17,7 @@ export const TwoFactorAuthModal: React.FC<Props> = ({ isOpen, onClose }) => {
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string>('');
   const [loadingQr, setLoadingQr] = useState<boolean>(true);
   const [verifying, setVerifying] = useState<boolean>(false);
+  const [pendingSecret, setPendingSecret] = useState<string>('');
 
   useEffect(() => {
     if (isOpen) {
@@ -25,18 +26,26 @@ export const TwoFactorAuthModal: React.FC<Props> = ({ isOpen, onClose }) => {
       setSuccess(false);
       setLoadingQr(true);
 
-      const targetEmail = userProfile?.email || 'yamayev2010@yandex.ru';
-      generateTOTPQRCodeUrl(totpSecret, targetEmail).then((url) => {
-        setQrCodeDataUrl(url);
+      const targetEmail = userProfile?.email || 'user@local';
+      if (!twoFactorEnabled) {
+        const secret = generateBase32Secret();
+        setPendingSecret(secret);
+        generateTOTPQRCodeUrl(secret, targetEmail).then((url) => {
+          setQrCodeDataUrl(url);
+          setLoadingQr(false);
+        });
+      } else {
+        setPendingSecret('');
+        setQrCodeDataUrl('');
         setLoadingQr(false);
-      });
+      }
     }
-  }, [isOpen, totpSecret, userProfile?.email]);
+  }, [isOpen, twoFactorEnabled, userProfile?.email]);
 
   if (!isOpen) return null;
 
   const handleCopySecret = () => {
-    navigator.clipboard?.writeText(totpSecret);
+    navigator.clipboard?.writeText(pendingSecret);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -51,12 +60,12 @@ export const TwoFactorAuthModal: React.FC<Props> = ({ isOpen, onClose }) => {
     setVerifying(true);
     setErrorMsg(null);
 
-    const isValid = await verifyTOTPCode(totpSecret, code);
+    const isValid = await verifyTOTPCode(pendingSecret, code);
     setVerifying(false);
 
     if (isValid) {
       setSuccess(true);
-      setTwoFactorEnabled(true);
+      setTwoFactorEnabled(true, pendingSecret);
       setTimeout(() => {
         setSuccess(false);
         onClose();
@@ -126,7 +135,7 @@ export const TwoFactorAuthModal: React.FC<Props> = ({ isOpen, onClose }) => {
                   Секретный ключ (для ручного ввода)
                 </span>
                 <span className="font-mono text-xs font-bold text-gray-900 dark:text-white tracking-wider">
-                  {totpSecret}
+                  {pendingSecret}
                 </span>
               </div>
               <button

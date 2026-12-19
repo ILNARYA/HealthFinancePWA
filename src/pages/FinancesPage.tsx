@@ -6,12 +6,26 @@ import {
   Plus, Stethoscope, TestTube, Pill, HeartPulse, X,
   Trash2, Wallet, Moon, Sun, Filter, Lock, Users, Camera, EyeOff, Eye, User
 } from 'lucide-react';
-import { monthsData, demoDoctors, categoryLabels, categoryColors, allDemoExpenses } from '../data/demo';
 import type { Expense } from '../types';
 import { useTheme } from '../context/ThemeContext';
 import { useFamily } from '../context/FamilyContext';
 import { FamilySwitcherModal } from '../components/family/FamilySwitcherModal';
 import { ReceiptScannerModal } from '../components/finances/ReceiptScannerModal';
+import { generateMonthOptions, currentMonthId } from '../utils/months';
+
+const categoryLabels: Record<string, string> = {
+  doctor: 'Приём врача',
+  analysis: 'Анализы',
+  medicine: 'Лекарства',
+  procedure: 'Процедуры',
+};
+
+const categoryColors: Record<string, string> = {
+  doctor: '#7c3aed',
+  analysis: '#3b82f6',
+  medicine: '#10b981',
+  procedure: '#f59e0b',
+};
 
 const categoryIcons: Record<string, React.ComponentType<{ size?: number; className?: string; style?: React.CSSProperties }>> = {
   doctor: Stethoscope,
@@ -20,41 +34,15 @@ const categoryIcons: Record<string, React.ComponentType<{ size?: number; classNa
   procedure: HeartPulse,
 };
 
-const monthPrefixes: Record<string, string> = {
-  nov2026: '2026-11',
-  oct2026: '2026-10',
-  sep2026: '2026-09',
-};
-
 const FinancesPage: React.FC = () => {
   const { isDark, toggleTheme } = useTheme();
-  const { activeMember, lockApp, isDemoMode, privacyMode, setPrivacyMode, viewScope, setViewScope, userProfile } = useFamily();
-  const isRealUser = Boolean(userProfile?.email && userProfile?.email !== 'alex.ivanov@example.com');
-  const isActuallyDemo = Boolean(isDemoMode && !isRealUser);
+  const { activeMember, lockApp, privacyMode, setPrivacyMode, viewScope, setViewScope, pushExpense, deleteExpenseRemote, syncWithGoogleSheets } = useFamily();
+  const monthOptions = React.useMemo(() => generateMonthOptions(12), []);
   const [showFamilyModal, setShowFamilyModal] = useState(false);
   const [showReceiptScanner, setShowReceiptScanner] = useState(false);
 
-  // Combine expenses across all months for state
-  const [selectedMonth, setSelectedMonth] = useState<string>('nov2026');
-  const demoExpenseIds = React.useMemo(() => new Set([
-    'e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7',
-    'oe1', 'oe2', 'oe3', 'oe4', 'oe5', 'oe6', 'oe7',
-    'se1', 'se2', 'se3', 'se4', 'se5'
-  ]), []);
-
+  const [selectedMonth, setSelectedMonth] = useState<string>(monthOptions[0]?.id || currentMonthId());
   const [allExpenses, setAllExpenses] = useState<Expense[]>(() => {
-    if (!isActuallyDemo) {
-      const saved = localStorage.getItem('app-expenses-list');
-      if (saved !== null) {
-        try {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed)) {
-            return parsed.filter((e: any) => !demoExpenseIds.has(e.id));
-          }
-        } catch {}
-      }
-      return [];
-    }
     const saved = localStorage.getItem('app-expenses-list');
     if (saved !== null) {
       try {
@@ -62,8 +50,9 @@ const FinancesPage: React.FC = () => {
         if (Array.isArray(parsed)) return parsed;
       } catch {}
     }
-    return allDemoExpenses;
+    return [];
   });
+
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [showForm, setShowForm] = useState(false);
   const [formData, setFormData] = useState({
@@ -80,25 +69,33 @@ const FinancesPage: React.FC = () => {
   };
 
   useEffect(() => {
-    if (!isActuallyDemo) {
-      const hasDemoData = allExpenses.some((e) => demoExpenseIds.has(e.id));
-      if (hasDemoData) {
-        const cleanList = allExpenses.filter((e) => !demoExpenseIds.has(e.id));
-        setAllExpenses(cleanList);
-        localStorage.setItem('app-expenses-list', JSON.stringify(cleanList));
-        return;
-      }
-    }
     localStorage.setItem('app-expenses-list', JSON.stringify(allExpenses));
-  }, [allExpenses, isActuallyDemo, demoExpenseIds]);
+  }, [allExpenses]);
 
-  const activePrefix = monthPrefixes[selectedMonth] || '2026-11';
+  useEffect(() => {
+    let cancelled = false;
+    syncWithGoogleSheets().then((ok) => {
+      if (!cancelled && ok) {
+        try {
+          const saved = JSON.parse(localStorage.getItem('app-expenses-list') || '[]');
+          if (Array.isArray(saved)) setAllExpenses(saved);
+        } catch {}
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const selectedMonthObj = monthOptions.find((m) => m.id === selectedMonth) || monthOptions[0];
+  const activePrefix = selectedMonthObj?.prefix || currentMonthId();
   const monthFiltered = allExpenses.filter((e) => e.date ? e.date.startsWith(activePrefix) : true);
   const expenses = viewScope === 'personal' && activeMember
     ? monthFiltered.filter((e) => {
         if (e.memberId) return e.memberId === activeMember.id;
         if (e.memberName && activeMember.name) return e.memberName.toLowerCase() === activeMember.name.toLowerCase();
-        return false;
+        return true;
       })
     : monthFiltered;
 
@@ -124,11 +121,6 @@ const FinancesPage: React.FC = () => {
   const activeCategoryObj = categoryTotals.find((c) => c.key === selectedCategory);
 
   const doctorsList = React.useMemo(() => {
-    // Only return demo doctors if strictly in demo mode AND demo expenses are present
-    const isActuallyDemo = isDemoMode && localStorage.getItem('app-is-demo') === 'true';
-    if (isActuallyDemo && allExpenses.length > 0) {
-      return demoDoctors;
-    }
     const map = new Map<string, { id: string; name: string; specialty: string; visits: number; totalSpent: number; lastVisit: string; avatar: string }>();
     allExpenses.forEach((exp) => {
       if (exp.doctor) {
@@ -150,10 +142,9 @@ const FinancesPage: React.FC = () => {
       }
     });
     return Array.from(map.values());
-  }, [isDemoMode, allExpenses]);
+  }, [allExpenses]);
 
   // Custom shape that handles active sector pop-out (radial expansion + elevation glow)
-  // Completely eliminates clipping or awkward stroke overlaps.
   const renderSectorShape = (props: any) => {
     const { cx, cy, innerRadius, outerRadius, startAngle, endAngle, fill, payload } = props;
     const isSelected = selectedCategory === payload?.key;
@@ -205,9 +196,20 @@ const FinancesPage: React.FC = () => {
       memberName: activeMember?.name,
     };
     setAllExpenses((prev) => [newExpense, ...prev]);
-    if (nowIso.startsWith('2026-11')) setSelectedMonth('nov2026');
-    else if (nowIso.startsWith('2026-10')) setSelectedMonth('oct2026');
-    else if (nowIso.startsWith('2026-09')) setSelectedMonth('sep2026');
+    setSelectedMonth(currentMonthId());
+
+    pushExpense({
+      'ID_Траты': newExpense.id,
+      'Дата': newExpense.date,
+      'Месяц': newExpense.date.slice(0, 7),
+      'Член_семьи': newExpense.memberName || '',
+      'Категория_расхода': newExpense.category,
+      'Название_услуги_или_лекарства': newExpense.title,
+      'Сумма_руб': newExpense.amount,
+      'Клиника_или_Врач': newExpense.doctor || '',
+      'Специальность': newExpense.specialty || '',
+      'Номер_чека_OCR': '',
+    });
 
     setFormData({ category: 'doctor', title: '', amount: '', doctor: '', specialty: '' });
     setShowForm(false);
@@ -215,9 +217,8 @@ const FinancesPage: React.FC = () => {
 
   const handleDelete = (id: string) => {
     setAllExpenses((prev) => prev.filter((e) => e.id !== id));
+    deleteExpenseRemote(id);
   };
-
-  const currentMonthObj = monthsData.find((m) => m.id === selectedMonth) || monthsData[0];
 
   return (
     <div className="px-4 pt-3 pb-6 flex flex-col gap-4">
@@ -317,14 +318,14 @@ const FinancesPage: React.FC = () => {
       </div>
 
       {/* Month Filter Bar */}
-      <div className="flex items-center justify-between bg-gray-100/80 dark:bg-[#1e2433] rounded-2xl p-1 border border-gray-200/50 dark:border-gray-700/50">
-        {monthsData.map((m) => {
+      <div className="flex items-center gap-1.5 bg-gray-100/80 dark:bg-[#1e2433] rounded-2xl p-1 border border-gray-200/50 dark:border-gray-700/50 overflow-x-auto no-scrollbar">
+        {monthOptions.map((m) => {
           const isSelected = selectedMonth === m.id;
           return (
             <button
               key={m.id}
               onClick={() => handleMonthChange(m.id)}
-              className={`flex-1 py-1.5 text-xs font-bold rounded-xl transition-all duration-200 ${
+              className={`flex-shrink-0 px-3 py-1.5 text-xs font-bold rounded-xl transition-all duration-200 whitespace-nowrap ${
                 isSelected
                   ? 'bg-white dark:bg-[#2b3347] text-purple-700 dark:text-purple-300 shadow-sm scale-[1.02]'
                   : 'text-gray-400 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'
@@ -342,7 +343,7 @@ const FinancesPage: React.FC = () => {
           <div className="flex items-center gap-2">
             <Wallet size={16} className="text-purple-200" />
             <span className="text-xs font-semibold text-purple-200 uppercase tracking-wider">
-              {currentMonthObj.label}
+              {selectedMonthObj?.label || ''}
             </span>
           </div>
           <span className="text-[11px] font-bold bg-white/10 px-2 py-0.5 rounded-full text-purple-100">
@@ -388,7 +389,7 @@ const FinancesPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Category Donut Chart with modern pop-out selection & center metrics */}
+      {/* Category Donut Chart */}
       <div className="bg-white dark:bg-[#161b26] rounded-3xl p-4.5 shadow-sm border border-purple-100/60 dark:border-purple-500/20 card-animate transition-colors">
         <div className="flex items-center justify-between mb-1">
           <div>
@@ -412,17 +413,16 @@ const FinancesPage: React.FC = () => {
           )}
         </div>
 
-        {/* Donut Container with Centered Information Hole or Empty State */}
         {expenses.length === 0 ? (
           <div className="py-7 text-center flex flex-col items-center justify-center">
             <div className="w-12 h-12 rounded-2xl bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-400 flex items-center justify-center mb-2 border border-purple-100 dark:border-purple-900/40">
               <Wallet size={22} />
             </div>
             <p className="text-xs font-bold text-gray-900 dark:text-white mb-0.5">
-              Расходов за выбранный период нет
+              Нет записей за этот месяц
             </p>
             <p className="text-[11px] text-gray-400 dark:text-gray-400 max-w-[260px] mx-auto mb-3">
-              Сфотографируйте первый чек (OCR) или внесите трату вручную
+              Сфотографируйте первый чек или внесите трату вручную
             </p>
             <div className="flex gap-2">
               <button
@@ -430,7 +430,7 @@ const FinancesPage: React.FC = () => {
                 className="py-1.5 px-3 bg-purple-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all"
               >
                 <Camera size={13} />
-                <span>Скан чека (ИИ)</span>
+                <span>Скан чека</span>
               </button>
               <button
                 onClick={() => setShowForm(true)}
@@ -521,7 +521,7 @@ const FinancesPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Category Legend & Clickable Selectors */}
+            {/* Category Legend */}
             <div className="grid grid-cols-2 gap-2 pt-2 border-t border-gray-100 dark:border-gray-800">
               {categoryTotals.map((c) => {
                 const isSelected = selectedCategory === c.key;
@@ -757,6 +757,7 @@ const FinancesPage: React.FC = () => {
           </div>
         </div>
       )}
+
       {/* Receipt Camera & OCR Scanner Modal */}
       <ReceiptScannerModal
         isOpen={showReceiptScanner}
@@ -768,9 +769,7 @@ const FinancesPage: React.FC = () => {
             memberName: newExp.memberName || activeMember?.name,
           };
           setAllExpenses((prev) => [taggedExp, ...prev]);
-          if (newExp.date?.startsWith('2026-11')) setSelectedMonth('nov2026');
-          else if (newExp.date?.startsWith('2026-10')) setSelectedMonth('oct2026');
-          else if (newExp.date?.startsWith('2026-09')) setSelectedMonth('sep2026');
+          setSelectedMonth(currentMonthId());
         }}
       />
 

@@ -1,5 +1,7 @@
 import QRCode from 'qrcode';
 
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
 // Base32 decoding table
 const base32Chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
@@ -18,7 +20,25 @@ function base32ToBytes(base32: string): Uint8Array {
   return bytes;
 }
 
-// Generate RFC 6238 TOTP code using Web Crypto API
+/**
+ * Генерация уникального случайного Base32-секрета для TOTP (20 байт = 160 бит).
+ */
+export function generateBase32Secret(byteLength: number = 20): string {
+  const bytes = new Uint8Array(byteLength);
+  window.crypto.getRandomValues(bytes);
+  let bits = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bits += bytes[i].toString(2).padStart(8, '0');
+  }
+  let secret = '';
+  for (let i = 0; i < bits.length; i += 5) {
+    const chunk = bits.slice(i, i + 5).padEnd(5, '0');
+    secret += BASE32_ALPHABET[parseInt(chunk, 2)];
+  }
+  return secret;
+}
+
+// Generate RFC 6238 TOTP code using Web Crypto API (HMAC-SHA-1)
 export async function generateTOTPCode(secret: string, timeOffsetSeconds: number = 0): Promise<string> {
   const epoch = Math.floor((Date.now() / 1000 + timeOffsetSeconds) / 30);
   const timeBuffer = new ArrayBuffer(8);
@@ -31,7 +51,7 @@ export async function generateTOTPCode(secret: string, timeOffsetSeconds: number
     keyBytes as ArrayBufferView<ArrayBuffer>,
     { name: 'HMAC', hash: 'SHA-1' },
     false,
-    ['sign']
+    ['sign'],
   );
 
   const signature = await window.crypto.subtle.sign('HMAC', cryptoKey, timeBuffer);
@@ -43,20 +63,18 @@ export async function generateTOTPCode(secret: string, timeOffsetSeconds: number
     ((hashBytes[offset + 2] & 0xff) << 8) |
     (hashBytes[offset + 3] & 0xff);
 
-  const otp = (binary % 1000000).toString().padStart(6, '0');
-  return otp;
+  return (binary % 1000000).toString().padStart(6, '0');
 }
 
-// Verify TOTP code allowing ±1 time window (±30 seconds clock drift)
+/**
+ * Честная проверка TOTP по RFC 6238: окно ±1 шаг (±30 секунд), без обходных кодов.
+ */
 export async function verifyTOTPCode(secret: string, enteredCode: string): Promise<boolean> {
   const cleanCode = enteredCode.trim().replace(/\s+/g, '');
-  if (!cleanCode || cleanCode.length !== 6) return false;
-
-  // Master backup code support (e.g. 000000 in emergencies/testing)
-  if (cleanCode === '000000') return true;
+  if (!cleanCode || cleanCode.length !== 6 || !/^\d{6}$/.test(cleanCode)) return false;
 
   try {
-    const offsets = [0, -30, 30, -60, 60];
+    const offsets = [0, -30, 30];
     for (const offset of offsets) {
       const valid = await generateTOTPCode(secret, offset);
       if (valid === cleanCode) {
@@ -65,8 +83,7 @@ export async function verifyTOTPCode(secret: string, enteredCode: string): Promi
     }
   } catch (e) {
     console.warn('TOTP verification error:', e);
-    // Fallback acceptance if crypto fails in sandbox
-    return cleanCode.length === 6;
+    return false;
   }
   return false;
 }
@@ -82,7 +99,7 @@ export async function generateTOTPQRCodeUrl(secret: string, email: string): Prom
       width: 240,
       margin: 1.5,
       color: {
-        dark: '#1e1b4b', // deep indigo/purple
+        dark: '#1e1b4b',
         light: '#ffffff',
       },
     });

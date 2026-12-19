@@ -1,34 +1,108 @@
 /**
- * Centralized API configuration & Google Apps Script backend integration
+ * Centralized API configuration & Google Apps Script backend integration.
+ *
+ * URL-гейтвея выбирается по приоритету:
+ *   1. Сохранённый URL в localStorage (общий для устройства/семьи).
+ *   2. URL-параметр приглашения (?api=...&family=... или ?syncUrl=...).
+ *   3. VITE_APPS_SCRIPT_URL из окружения (fallback).
  */
 
-export const DEFAULT_APPS_SCRIPT_URL =
-  'https://script.google.com/macros/s/AKfycbzbT_ignkyLdWZZsCO2SLfB22GNJ4h0wl1YDgXB54yyUSOU3PIdHZPRiDMPD4p3vfxI/exec';
+const STORAGE_KEY = 'app-google-script-url';
+const FAMILY_STORAGE_KEY = 'app-family-id';
+
+export const DEFAULT_APPS_SCRIPT_URL: string =
+  (import.meta.env.VITE_APPS_SCRIPT_URL as string) || '';
+
+export const TEMPLATE_SHEET_URL: string =
+  (import.meta.env.VITE_TEMPLATE_SHEET_URL as string) ||
+  'https://docs.google.com/spreadsheets/d/1zf03OeKysENwtL2gLEsIhDse_rK37oGCgaYFzlgXe7Q/copy';
 
 export const getAppsScriptUrl = (): string => {
   try {
-    const saved = localStorage.getItem('app-google-script-url');
+    const saved = localStorage.getItem(STORAGE_KEY);
     if (saved && saved.trim().startsWith('http')) {
       return saved.trim();
     }
   } catch (e) {
     console.warn('Could not read from localStorage:', e);
   }
+
+  try {
+    const urlParams = new URLSearchParams(window.location.search);
+    const hashQuery = window.location.hash.includes('?') ? window.location.hash.split('?')[1] : '';
+    const hashParams = new URLSearchParams(hashQuery);
+    const incoming =
+      urlParams.get('api') ||
+      urlParams.get('syncUrl') ||
+      urlParams.get('scriptUrl') ||
+      hashParams.get('api') ||
+      hashParams.get('syncUrl') ||
+      hashParams.get('scriptUrl');
+    if (incoming) {
+      const decoded = decodeURIComponent(incoming).trim();
+      if (decoded.startsWith('http')) {
+        return decoded;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
   return DEFAULT_APPS_SCRIPT_URL;
 };
 
 export const saveAppsScriptUrl = (url: string): void => {
   try {
     const clean = url.trim();
-    if (clean) {
-      localStorage.setItem('app-google-script-url', clean);
+    if (clean && clean.startsWith('http')) {
+      localStorage.setItem(STORAGE_KEY, clean);
     } else {
-      localStorage.setItem('app-google-script-url', DEFAULT_APPS_SCRIPT_URL);
+      localStorage.removeItem(STORAGE_KEY);
     }
   } catch (e) {
     console.warn('Could not write to localStorage:', e);
   }
 };
+
+export const getFamilyId = (): string => {
+  try {
+    const saved = localStorage.getItem(FAMILY_STORAGE_KEY);
+    if (saved) return saved;
+  } catch {
+    // ignore
+  }
+
+  try {
+    const urlParams = new URLSearchParams(window.location.search);
+    const hashQuery = window.location.hash.includes('?') ? window.location.hash.split('?')[1] : '';
+    const hashParams = new URLSearchParams(hashQuery);
+    const fam = urlParams.get('family') || hashParams.get('family');
+    if (fam && fam.trim()) {
+      localStorage.setItem(FAMILY_STORAGE_KEY, fam.trim());
+      return fam.trim();
+    }
+  } catch {
+    // ignore
+  }
+
+  return '';
+};
+
+/**
+ * SHA-256 хэш пароля с солью от email/ID (Web Crypto API).
+ * Пароль в открытом виде никогда не отправляется и не сохраняется.
+ */
+export async function hashPassword(password: string, salt: string): Promise<string> {
+  const normalizedSalt = salt.toLowerCase().trim();
+  const data = new TextEncoder().encode(`${normalizedSalt}::${password}`);
+  const digest = await window.crypto.subtle.digest('SHA-256', data);
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (const b of bytes) {
+    hex += b.toString(16).padStart(2, '0');
+  }
+  return hex;
+}
 
 export interface RemoteUserRecord {
   ID_Пользователя?: string;
@@ -46,67 +120,59 @@ export interface RemoteUserRecord {
   Группа_крови?: string;
   Полис_ОМС?: string;
   Дата_регистрации?: string;
+  twoFactorEnabled?: boolean;
   [key: string]: any;
 }
 
-/**
- * Fetch all registered users from the Google Sheets backend table
- */
-export async function fetchRemoteUsers(): Promise<RemoteUserRecord[]> {
+async function postAction(payload: Record<string, unknown>): Promise<any> {
   const url = getAppsScriptUrl();
+  if (!url) {
+    return { success: false, error: 'NO_GATEWAY', message: 'Не настроен URL шлюза Apps Script. Откройте Настройки и подключите базу.' };
+  }
   try {
-    const res = await fetch(`${url}?table=users`, {
-      method: 'GET',
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(payload),
     });
-    if (!res.ok) return [];
-    const data = await res.json();
-    if (data && data.success && Array.isArray(data.data)) {
-      return data.data;
-    }
-  } catch (err) {
-    console.warn('fetchRemoteUsers error:', err);
+    return await res.json();
+  } catch (err: any) {
+    return { success: false, error: err.message || 'NETWORK_ERROR', message: 'Сетевая ошибка при обращении к серверу.' };
   }
-  return [];
 }
 
-/**
- * Check if a user with the given email exists in remote Google Sheet or local registry
- */
-export async function findUserByEmail(email: string): Promise<RemoteUserRecord | null> {
-  const cleanEmail = email.trim().toLowerCase();
-  if (!cleanEmail) return null;
-
-  // 1. Check local registry first
+export async function pingAppsScript(): Promise<{ success: boolean; message?: string }> {
+  const url = getAppsScriptUrl();
+  if (!url) return { success: false, message: 'URL шлюза не задан.' };
   try {
-    const localRegistry = JSON.parse(localStorage.getItem('app-users-registry-db') || '[]');
-    const localMatch = localRegistry.find(
-      (u: any) => u.email?.toLowerCase() === cleanEmail || u.personalId?.toLowerCase() === cleanEmail
-    );
-    if (localMatch) return localMatch;
-  } catch {
-    // ignore
+    const res = await fetch(`${url}?action=ping`, { method: 'GET' });
+    const data = await res.json();
+    return { success: Boolean(data && data.success), message: data?.status || (data?.error as string) };
+  } catch (err: any) {
+    return { success: false, message: err.message || 'Нет соединения со шлюзом.' };
   }
-
-  // 2. Check remote Google Sheet
-  const remoteUsers = await fetchRemoteUsers();
-  const remoteMatch = remoteUsers.find((u) => {
-    const uEmail = (u.Email || u.email || '').toString().toLowerCase().trim();
-    return uEmail === cleanEmail;
-  });
-
-  return remoteMatch || null;
 }
 
-/**
- * Append new user record to Google Sheets table 'users'
- */
-export async function appendUserToRemoteSheet(user: {
-  id: string;
-  personalId: string;
-  firstName: string;
-  lastName: string;
-  middleName?: string;
+export async function checkUser(email: string): Promise<{ exists: boolean; user?: RemoteUserRecord | null }> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail) return { exists: false, user: null };
+  const url = getAppsScriptUrl();
+  if (!url) return { exists: false, user: null };
+  try {
+    const res = await fetch(`${url}?action=checkUser&email=${encodeURIComponent(cleanEmail)}`, { method: 'GET' });
+    const data = await res.json();
+    return { exists: Boolean(data?.success && data?.exists), user: data?.user || null };
+  } catch {
+    return { exists: false, user: null };
+  }
+}
+
+export interface RegisterPayload {
   email: string;
+  passwordHash: string;
+  firstName?: string;
+  lastName?: string;
+  middleName?: string;
   birthYear?: number;
   gender?: string;
   height?: number;
@@ -115,181 +181,81 @@ export async function appendUserToRemoteSheet(user: {
   bloodType?: string;
   policyOMS?: string;
   familyRole?: string;
-  familyName?: string;
-  password?: string;
-}): Promise<boolean> {
-  const url = getAppsScriptUrl();
-  try {
-    const payload = {
-      action: 'verifyAndRegister',
-      email: user.email.toLowerCase().trim(),
-      code: 'VERIFIED_OTP',
-      table: 'users',
-      data: {
-        'ID_Пользователя': user.id,
-        'Персональный_ID': user.personalId,
-        'Фамилия': user.lastName,
-        'Имя': user.firstName,
-        'Отчество': user.middleName || '',
-        'Роль_в_семье': user.familyRole || 'Глава семьи',
-        'Email': user.email.toLowerCase().trim(),
-        'Год_рождения': user.birthYear || 1995,
-        'Пол': user.gender === 'female' ? 'Женский' : 'Мужской',
-        'Рост_см': user.height || 175,
-        'Вес_кг': user.weight || 70,
-        'ИМТ': user.bmi || 22.9,
-        'Группа_крови': user.bloodType || 'A(II) Rh+',
-        'Полис_ОМС': user.policyOMS || '1694 0000 0000 0000',
-        'Дата_регистрации': new Date().toISOString(),
-      },
-      profile: {
-        id: user.id,
-        personalId: user.personalId,
-        firstName: user.firstName,
-        lastName: user.lastName,
-        middleName: user.middleName || '',
-        email: user.email.toLowerCase().trim(),
-        password: user.password || '******',
-      },
-    };
-
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(payload),
-    });
-
-    const data = await res.json();
-    return Boolean(data && data.success);
-  } catch (err) {
-    console.warn('appendUserToRemoteSheet error:', err);
-    return false;
-  }
 }
 
-/**
- * Delete a user from remote Google Sheet by email
- */
+export async function registerUserRemote(payload: RegisterPayload): Promise<any> {
+  return postAction({ action: 'registerUser', ...payload });
+}
+
+export async function loginUserRemote(email: string, passwordHash: string): Promise<any> {
+  return postAction({ action: 'loginUser', email: email.trim().toLowerCase(), passwordHash });
+}
+
+export async function sendVerificationCode(email: string, purpose: string = 'reset_password'): Promise<any> {
+  return postAction({ action: 'sendVerificationCode', email: email.trim().toLowerCase(), purpose });
+}
+
+export async function verifyCodeAndResetPassword(
+  email: string,
+  code: string,
+  newPasswordHash: string,
+): Promise<any> {
+  return postAction({ action: 'verifyCodeAndResetPassword', email: email.trim().toLowerCase(), code: code.trim(), newPasswordHash });
+}
+
+export async function verifyCode(email: string, code: string): Promise<any> {
+  return postAction({ action: 'verifyCode', email: email.trim().toLowerCase(), code: code.trim() });
+}
+
 export async function deleteRemoteUser(email: string): Promise<boolean> {
   const cleanEmail = email.trim().toLowerCase();
   if (!cleanEmail) return false;
-  const url = getAppsScriptUrl();
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ action: 'deleteUser', email: cleanEmail }),
-    });
-    const data = await res.json();
-    return Boolean(data && data.success);
-  } catch (err) {
-    console.warn('deleteRemoteUser error:', err);
-    return false;
-  }
+  const res = await postAction({ action: 'deleteUser', email: cleanEmail });
+  return Boolean(res && res.success);
 }
 
-/**
- * Send 6-digit OTP code to email specifically for password recovery
- */
-export async function sendPasswordResetOtp(email: string, code: string): Promise<{ success: boolean; error?: string; message?: string }> {
-  const cleanEmail = email.trim().toLowerCase();
-  if (!cleanEmail) return { success: false, error: 'INVALID_EMAIL' };
+// === Двусторонняя синхронизация (строго по familyId) ===
+
+export async function pullAll(familyId: string): Promise<any> {
+  return postAction({ action: 'pullAll', familyId });
+}
+
+export async function syncExpenseRemote(familyId: string, data: Record<string, unknown>): Promise<any> {
+  return postAction({ action: 'syncExpense', familyId, data });
+}
+
+export async function deleteExpenseRemote(familyId: string, id: string): Promise<any> {
+  return postAction({ action: 'deleteExpense', familyId, id });
+}
+
+export async function syncBiomarkersRemote(familyId: string, items: Record<string, unknown>[]): Promise<any> {
+  return postAction({ action: 'syncBiomarkers', familyId, items });
+}
+
+// === Gemini relay (ключ берётся на сервере, не передаётся с клиента) ===
+
+export async function parseDocument(
+  mode: 'receipt' | 'analysis',
+  imageBase64: string,
+  mimeType: string,
+): Promise<any> {
   const url = getAppsScriptUrl();
+  if (!url) return { success: false, error: 'NO_GATEWAY', message: 'Не настроен URL шлюза Apps Script.' };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 90000);
+
   try {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
-        action: 'sendPasswordResetCode',
-        email: cleanEmail,
-        code,
-        purpose: 'reset_password',
-      }),
+      body: JSON.stringify({ action: 'parseDocument', mode, image: imageBase64, mimeType }),
+      signal: controller.signal,
     });
-    const data = await res.json();
-    if (!data.success && data.error === 'USER_NOT_FOUND') {
-      // Fallback: send as standard verification code so older GAS deployments still dispatch
-      const fallbackRes = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'sendVerificationCode',
-          email: cleanEmail,
-          code,
-          purpose: 'pin_reset',
-        }),
-      });
-      return await fallbackRes.json();
-    }
-    return data;
+    return await res.json();
   } catch (err: any) {
-    console.warn('sendPasswordResetOtp error:', err);
-    return { success: false, error: err.message || 'NETWORK_ERROR' };
+    return { success: false, error: 'PARSE_FAILED', message: err.name === 'AbortError' ? 'Превышен таймаут запроса (90 секунд).' : (err.message || 'Сетевая ошибка.') };
+  } finally {
+    clearTimeout(timer);
   }
 }
-
-/**
- * Send 6-digit OTP code specifically for PIN-code reset
- */
-export async function sendPinResetOtp(email: string, code: string): Promise<{ success: boolean; error?: string; message?: string }> {
-  const cleanEmail = email.trim().toLowerCase();
-  if (!cleanEmail) return { success: false, error: 'INVALID_EMAIL' };
-  const url = getAppsScriptUrl();
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
-        action: 'sendPinResetCode',
-        email: cleanEmail,
-        code,
-        purpose: 'pin_reset',
-      }),
-    });
-    const data = await res.json();
-    if (!data.success) {
-      // Fallback to sendVerificationCode
-      const fallbackRes = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'sendVerificationCode',
-          email: cleanEmail,
-          code,
-          purpose: 'pin_reset',
-        }),
-      });
-      return await fallbackRes.json();
-    }
-    return data;
-  } catch (err: any) {
-    console.warn('sendPinResetOtp error:', err);
-    return { success: false, error: err.message || 'NETWORK_ERROR' };
-  }
-}
-
-/**
- * Reset user password in remote Google Sheet
- */
-export async function resetRemoteUserPassword(email: string, newPassword: string): Promise<boolean> {
-  const cleanEmail = email.trim().toLowerCase();
-  if (!cleanEmail || !newPassword) return false;
-  const url = getAppsScriptUrl();
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
-        action: 'resetPassword',
-        email: cleanEmail,
-        newPassword,
-      }),
-    });
-    const data = await res.json();
-    return Boolean(data && data.success);
-  } catch (err) {
-    console.warn('resetRemoteUserPassword error:', err);
-    return false;
-  }
-}
-

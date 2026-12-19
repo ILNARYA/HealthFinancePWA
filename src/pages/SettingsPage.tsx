@@ -8,7 +8,6 @@ import {
   UserCheck, UserPlus, Baby, Sparkles, LogOut, Trash2,
   Share2, Download, User
 } from 'lucide-react';
-import { demoBiomarkers, demoExpenses, demoDoctors, demoHealthScore } from '../data/demo';
 import { exportHealthDataToExcel, parseExcelImport } from '../utils/excelService';
 import { useTheme } from '../context/ThemeContext';
 import { useFamily } from '../context/FamilyContext';
@@ -18,7 +17,9 @@ import { RegisterModal } from '../components/auth/RegisterModal';
 import { InviteMemberModal } from '../components/family/InviteMemberModal';
 import { AddChildModal } from '../components/family/AddChildModal';
 import { formatYears } from '../utils/formatters';
-import { DEFAULT_APPS_SCRIPT_URL } from '../config/api';
+import { DEFAULT_APPS_SCRIPT_URL, pingAppsScript, TEMPLATE_SHEET_URL } from '../config/api';
+import type { Expense, Doctor, HealthScore, AnalysisResult } from '../types';
+import { generateMonthOptions, currentMonthId } from '../utils/months';
 
 interface Connection {
   id: string;
@@ -27,6 +28,27 @@ interface Connection {
   icon: React.ComponentType<{ size?: number; className?: string }>;
   connected: boolean;
   details: string;
+}
+
+function deriveDoctors(expenses: Expense[]): Doctor[] {
+  const map = new Map<string, Doctor>();
+  expenses.forEach((e) => {
+    if (!e.doctor) return;
+    const existing = map.get(e.doctor) || {
+      id: e.doctor,
+      name: e.doctor,
+      specialty: e.specialty || 'Врач-специалист',
+      totalSpent: 0,
+      visits: 0,
+      lastVisit: e.date || '',
+      avatar: '👨‍⚕️',
+    };
+    existing.visits += 1;
+    existing.totalSpent += e.amount;
+    if (e.date && e.date > existing.lastVisit) existing.lastVisit = e.date;
+    map.set(e.doctor, existing);
+  });
+  return Array.from(map.values());
 }
 
 const SettingsPage: React.FC = () => {
@@ -57,7 +79,6 @@ const SettingsPage: React.FC = () => {
     lockApp,
     logout,
     purgeAllDataAndReset,
-    loadDemoData,
     viewScope,
     setViewScope,
   } = useFamily();
@@ -175,10 +196,18 @@ const SettingsPage: React.FC = () => {
       setTimeout(() => setMessage(null), 3500);
       return;
     }
-    const shareUrl = `${window.location.origin}${window.location.pathname}#/?syncUrl=${encodeURIComponent(targetUrl)}`;
+    const familyParam = userProfile.personalId || userProfile.id || '';
+    const shareUrl = `${window.location.origin}${window.location.pathname}#/?api=${encodeURIComponent(targetUrl)}&family=${encodeURIComponent(familyParam)}`;
     navigator.clipboard.writeText(shareUrl);
-    setMessage('Семейная ссылка скопирована! Отправьте её жене или родственникам в мессенджере.');
+    setMessage('Семейная ссылка скопирована! Отправьте её членам семьи — база подключится автоматически.');
     setTimeout(() => setMessage(null), 4000);
+  };
+
+  const handleCheckGateway = async () => {
+    setAppsScriptUrl(scriptUrlInput);
+    const res = await pingAppsScript();
+    setMessage(res.success ? '✅ Шлюз подключён, рабочие листы инициализированы.' : ('❌ ' + (res.message || 'нет соединения со шлюзом.')));
+    setTimeout(() => setMessage(null), 5000);
   };
 
   const [showRegisterModal, setShowRegisterModal] = useState(false);
@@ -222,12 +251,38 @@ const SettingsPage: React.FC = () => {
   };
 
   const handleExcelExport = () => {
+    let expenses: Expense[] = [];
+    try {
+      const raw = localStorage.getItem('app-expenses-list');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) expenses = parsed;
+      }
+    } catch {}
+
+    let analysis: AnalysisResult | null = null;
+    try {
+      const raw = localStorage.getItem('app-last-analysis');
+      if (raw) analysis = JSON.parse(raw);
+    } catch {}
+
+    const biomarkers = analysis?.biomarkers || [];
+    const doctors = deriveDoctors(expenses);
+    const score: HealthScore = { metabolism: 0, sleepRecovery: 0, immune: 0, kidney: 0, liver: 0, blood: 0, overall: 0 };
+    const monthLabel = generateMonthOptions(1)[0]?.label || currentMonthId();
+
+    if (expenses.length === 0 && biomarkers.length === 0) {
+      setMessage('Нет данных для экспорта. Добавьте расходы или показатели анализов.');
+      setTimeout(() => setMessage(null), 4000);
+      return;
+    }
+
     const fileName = exportHealthDataToExcel({
-      expenses: demoExpenses,
-      biomarkers: demoBiomarkers,
-      doctors: demoDoctors,
-      score: demoHealthScore,
-      monthName: 'Ноябрь 2026',
+      expenses,
+      biomarkers,
+      doctors,
+      score,
+      monthName: monthLabel,
     });
     setMessage(`Книга Excel «${fileName}» сохранена! Откройте её в Microsoft Office.`);
     setTimeout(() => setMessage(null), 4000);
@@ -473,10 +528,6 @@ const SettingsPage: React.FC = () => {
               <p className="text-[10px] text-gray-400">Шифрование данных и медицинская тайна</p>
             </div>
           </div>
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold border border-emerald-200 dark:border-emerald-800 flex-shrink-0">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-            AES-256
-          </span>
         </div>
 
         <div className="space-y-3 pt-1">
@@ -724,29 +775,18 @@ const SettingsPage: React.FC = () => {
             </span>
           </div>
 
-          <div className="bg-purple-50/50 dark:bg-[#1a202c]/60 rounded-2xl p-2.5 border border-purple-100 dark:border-purple-900/40 text-[10px] space-y-1.5 mb-2.5">
-            <div className="flex items-center justify-between text-gray-500 dark:text-gray-400">
-              <span>Синхронизированные листы базы:</span>
-              <span className="font-bold text-purple-700 dark:text-purple-400">5 листов онлайн</span>
-            </div>
-            <div className="flex flex-wrap gap-1 text-[9px] font-semibold text-gray-600 dark:text-gray-300">
-              <span className="bg-white dark:bg-[#252d3d] px-1.5 py-0.5 rounded shadow-2xs">Пользователи</span>
-              <span className="bg-white dark:bg-[#252d3d] px-1.5 py-0.5 rounded shadow-2xs">Биомаркеры</span>
-              <span className="bg-white dark:bg-[#252d3d] px-1.5 py-0.5 rounded shadow-2xs">Расходы</span>
-              <span className="bg-white dark:bg-[#252d3d] px-1.5 py-0.5 rounded shadow-2xs">Score</span>
-              <span className="bg-white dark:bg-[#252d3d] px-1.5 py-0.5 rounded shadow-2xs">Инвайты</span>
-            </div>
-            {currentSheetLink ? (
+          {currentSheetLink ? (
+            <div className="bg-purple-50/50 dark:bg-[#1a202c]/60 rounded-2xl p-2.5 border border-purple-100 dark:border-purple-900/40 mb-2.5">
               <a
                 href={currentSheetLink}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="mt-1 w-full py-1.5 px-2.5 bg-purple-700 hover:bg-purple-800 text-white rounded-xl font-bold flex items-center justify-center gap-1 transition-all text-center block text-[11px]"
+                className="w-full py-1.5 px-2.5 bg-purple-700 hover:bg-purple-800 text-white rounded-xl font-bold flex items-center justify-center gap-1 transition-all text-center text-[11px]"
               >
                 <span>Открыть семейную таблицу в Google ↗</span>
               </a>
-            ) : null}
-          </div>
+            </div>
+          ) : null}
 
           <div className="space-y-2.5">
             {/* Google Sheet Direct Link / ID - Masked for Privacy */}
@@ -799,17 +839,21 @@ const SettingsPage: React.FC = () => {
               )}
             </div>
 
-            <div className="flex items-center justify-between pt-0.5">
-              <span className="text-[10px] text-gray-400">
-                Защищённое SSL-соединение
-              </span>
-              <button
-                onClick={handleSyncNow}
-                disabled={syncing}
-                className="text-xs font-bold text-purple-700 dark:text-purple-400 hover:underline flex items-center gap-1 disabled:opacity-50"
+            <div className="flex items-center justify-between pt-0.5 gap-2">
+              <a
+                href={TEMPLATE_SHEET_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 hover:underline"
               >
-                <RefreshCw size={12} className={syncing ? 'animate-spin' : ''} />
-                <span>{syncing ? 'Проверка...' : 'Проверить связь'}</span>
+                Открыть шаблон Google Таблицы ↗
+              </a>
+              <button
+                onClick={handleCheckGateway}
+                className="text-xs font-bold text-purple-700 dark:text-purple-400 hover:underline flex items-center gap-1"
+              >
+                <RefreshCw size={12} />
+                <span>Проверить связь и инициализировать листы</span>
               </button>
             </div>
 
@@ -828,10 +872,7 @@ const SettingsPage: React.FC = () => {
                 <div className="mt-2 p-3 rounded-2xl bg-gray-50/80 dark:bg-[#1a202c]/70 border border-gray-200/60 dark:border-gray-700/60 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-bold text-gray-500 dark:text-gray-400">
-                      Web App Exec URL (Защищённый шлюз):
-                    </span>
-                    <span className="text-[9px] font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-200 dark:border-emerald-800">
-                      Write-Only
+                      Web App Exec URL (Apps Script):
                     </span>
                   </div>
 
@@ -1125,7 +1166,7 @@ const SettingsPage: React.FC = () => {
         </div>
       </div>
 
-      {/* 7. Reset / Demo / Logout Actions */}
+      {/* 7. Reset / Logout Actions */}
       <div className="bg-white dark:bg-[#161b26] rounded-3xl p-4.5 shadow-sm border border-purple-100/60 dark:border-purple-500/20 card-animate transition-colors w-full space-y-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3 min-w-0">
@@ -1163,14 +1204,6 @@ const SettingsPage: React.FC = () => {
           >
             <Trash2 size={13} className="text-rose-500" />
             <span>Очистить данные (Сброс для перерегистрации)</span>
-          </button>
-          <button
-            onClick={loadDemoData}
-            className="py-2 px-3 rounded-xl bg-purple-50 hover:bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors border border-purple-200 dark:border-purple-800 flex-shrink-0"
-            title="Заполнить демо-данными для тестирования"
-          >
-            <Sparkles size={12} />
-            <span>Демо-данные</span>
           </button>
         </div>
       </div>

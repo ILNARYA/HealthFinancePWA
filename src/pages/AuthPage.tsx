@@ -5,24 +5,50 @@ import {
   Sparkles, Scale, ArrowRight, Sun, Moon,
   CheckCircle2, X, UserPlus, Check, Loader2, KeyRound
 } from 'lucide-react';
-import { useFamily, knownAdultRegistry } from '../context/FamilyContext';
+import { useFamily } from '../context/FamilyContext';
 import { useTheme } from '../context/ThemeContext';
 import { formatYears } from '../utils/formatters';
 import {
   getAppsScriptUrl,
-  fetchRemoteUsers,
-  findUserByEmail,
-  appendUserToRemoteSheet,
+  saveAppsScriptUrl,
+  pingAppsScript,
+  hashPassword,
+  loginUserRemote,
+  registerUserRemote,
+  sendVerificationCode,
+  verifyCodeAndResetPassword,
+  verifyCode,
+  checkUser,
   deleteRemoteUser,
-  sendPasswordResetOtp,
-  resetRemoteUserPassword
+  TEMPLATE_SHEET_URL,
 } from '../config/api';
 import { verifyTOTPCode } from '../utils/totp';
 import { CustomSelect, BLOOD_GROUP_OPTIONS } from '../components/common/CustomSelect';
 
+function normalizeRemoteUser(u: any): any {
+  return {
+    id: u.ID_Пользователя || u.id || `user_${Date.now()}`,
+    personalId: u.Персональный_ID || u.personalId || '',
+    firstName: u.Имя || u.firstName || 'Пользователь',
+    lastName: u.Фамилия || u.lastName || '',
+    middleName: u.Отчество || u.middleName || '',
+    email: (u.Email || u.email || '').trim(),
+    birthYear: Number(u.Год_рождения || u.birthYear) || 1995,
+    gender: u.Пол === 'Женский' ? 'female' : 'male',
+    height: Number(u.Рост_см || u.height) || 175,
+    weight: Number(u.Вес_кг || u.weight) || 70,
+    bmi: Number(u.ИМТ || u.bmi) || 22.9,
+    bloodType: u.Группа_крови || u.bloodType || 'A(II) Rh+',
+    policyOMS: u.Полис_ОМС || u.policyOMS || '',
+    familyRole: u.Роль_в_семье || 'head',
+    familyName: 'Моя семья',
+    twoFactorEnabled: Boolean(u.twoFactorEnabled),
+  };
+}
+
 export const AuthPage: React.FC = () => {
   const navigate = useNavigate();
-  const { login, register, loadDemoData, totpSecret } = useFamily();
+  const { login, register } = useFamily();
   const { isDark, toggleTheme } = useTheme();
 
   const [mode, setMode] = useState<'welcome' | 'login' | 'register' | 'forgot_password'>('welcome');
@@ -56,17 +82,16 @@ export const AuthPage: React.FC = () => {
 
   // Email verification state for anti-spam & account security
   const [regStep, setRegStep] = useState<'form' | 'verify'>('form');
-  const [verificationCode, setVerificationCode] = useState<string>('');
   const [enteredCode, setEnteredCode] = useState<string>('');
   const [codeError, setCodeError] = useState<string | null>(null);
   const [countdown, setCountdown] = useState<number>(0);
   const [isSendingCode, setIsSendingCode] = useState(false);
   const [duplicatePromptEmail, setDuplicatePromptEmail] = useState<string | null>(null);
+  const [pendingRegPasswordHash, setPendingRegPasswordHash] = useState('');
 
   // Password Reset state ("Забыли пароль?")
   const [resetStep, setResetStep] = useState<'email' | 'verify'>('email');
   const [resetEmail, setResetEmail] = useState('');
-  const [resetCode, setResetCode] = useState('');
   const [resetEnteredCode, setResetEnteredCode] = useState('');
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetConfirmPassword, setResetConfirmPassword] = useState('');
@@ -99,6 +124,17 @@ export const AuthPage: React.FC = () => {
   const [customGoogleEmail, setCustomGoogleEmail] = useState('');
   const [customGoogleName, setCustomGoogleName] = useState('');
 
+  // BYOD: подключение собственной Google Таблицы
+  const [byodUrl, setByodUrl] = useState<string>(() => getAppsScriptUrl());
+  const [byodStatus, setByodStatus] = useState<string | null>(null);
+
+  const handleCheckGateway = async () => {
+    saveAppsScriptUrl(byodUrl);
+    const res = await pingAppsScript();
+    setByodStatus(res.success ? '✅ Шлюз подключён, рабочие листы инициализированы.' : ('❌ ' + (res.message || 'нет соединения со шлюзом.')));
+    setTimeout(() => setByodStatus(null), 5000);
+  };
+
   // Real-time BMI calculation for register
   const numHeight = Number(regHeight) || 170;
   const numWeight = Number(regWeight) || 70;
@@ -117,107 +153,54 @@ export const AuthPage: React.FC = () => {
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!loginId.trim()) return;
-
     const cleanLogin = loginId.trim().toLowerCase();
-    const existingUsers = JSON.parse(localStorage.getItem('app-users-registry-db') || '[]');
-    let registeredUser = existingUsers.find(
-      (u: any) => u.email?.toLowerCase() === cleanLogin || u.personalId?.toLowerCase() === cleanLogin
-    );
+    if (!cleanLogin) return;
+    if (!loginPassword.trim()) {
+      setSuccessToast('Введите пароль.');
+      setTimeout(() => setSuccessToast(null), 3500);
+      return;
+    }
 
-    // 1. Check known adult registry (demo users)
-    const knownAdult = knownAdultRegistry.find(
-      (u) => u.personalId.toLowerCase() === cleanLogin || u.email.toLowerCase() === cleanLogin
-    );
+    const passwordHash = await hashPassword(loginPassword.trim(), cleanLogin);
+    const res = await loginUserRemote(cleanLogin, passwordHash);
 
-    // 2. Check current stored profile
-    const currentProfile = JSON.parse(localStorage.getItem('app-user-profile') || '{}');
-    const isCurrentSaved = currentProfile.email && currentProfile.email.toLowerCase() === cleanLogin;
-
-    // 3. Check Google Apps Script backend sheet (table=users)
-    let appsScriptUser: any = null;
-    if (!registeredUser && !knownAdult && !isCurrentSaved) {
-      try {
-        const remoteUsers = await fetchRemoteUsers();
-        const remoteMatch = remoteUsers.find((u: any) => {
-          const uEmail = (u.Email || u.email || '').toString().toLowerCase().trim();
-          const uId = (u['ID_Пользователя'] || u['Персональный_ID'] || '').toString().toLowerCase().trim();
-          return uEmail === cleanLogin || uId === cleanLogin;
-        });
-
-        if (remoteMatch) {
-          appsScriptUser = {
-            id: remoteMatch['ID_Пользователя'] || remoteMatch.id || `user_${Date.now()}`,
-            personalId: remoteMatch['Персональный_ID'] || remoteMatch.personalId || 'MED-9402',
-            email: (remoteMatch.Email || remoteMatch.email || cleanLogin).toString().trim(),
-            name: `${remoteMatch['Имя'] || ''} ${remoteMatch['Фамилия'] || ''}`.trim() || 'Пользователь',
-            firstName: remoteMatch['Имя'] || remoteMatch.firstName || 'Пользователь',
-            lastName: remoteMatch['Фамилия'] || remoteMatch.lastName || 'Семья',
-            middleName: remoteMatch['Отчество'] || remoteMatch.middleName || '',
-            familyRole: remoteMatch['Роль_в_семье'] || 'head',
-            birthYear: Number(remoteMatch['Год_рождения']) || 1995,
-            gender: remoteMatch['Пол'] === 'Женский' ? 'female' : 'male',
-            height: Number(remoteMatch['Рост_см']) || 175,
-            weight: Number(remoteMatch['Вес_кг']) || 70,
-            bmi: Number(remoteMatch['ИМТ']) || 22.9,
-            bloodType: remoteMatch['Группа_крови'] || 'A(II) Rh+',
-            policyOMS: remoteMatch['Полис_ОМС'] || '',
-            password: remoteMatch['Пароль'] || 'pass1234',
-          };
-          existingUsers.push(appsScriptUser);
-          localStorage.setItem('app-users-registry-db', JSON.stringify(existingUsers));
-        }
-      } catch (err) {
-        console.warn('Google Sheets users query notice:', err);
+    if (!res || !res.success) {
+      if (res?.error === 'USER_NOT_FOUND') {
+        setSuccessToast('❌ Пользователь не найден. Пройдите регистрацию.');
+      } else if (res?.error === 'INVALID_PASSWORD') {
+        setSuccessToast('❌ Неверный email или пароль.');
+      } else if (res?.error === 'NO_GATEWAY') {
+        setSuccessToast('⚠️ Подключите базу Google Таблиц в Настройках.');
+      } else {
+        setSuccessToast('❌ Ошибка авторизации: ' + (res?.message || 'нет соединения с сервером.'));
       }
-    }
-
-    const matchedUser = registeredUser || knownAdult || (isCurrentSaved ? currentProfile : null) || appsScriptUser;
-
-    // STRICT VALIDATION: If user does not exist in any database
-    if (!matchedUser) {
-      setSuccessToast(`❌ Пользователь «${loginId}» не зарегистрирован в базе. Пожалуйста, пройдите регистрацию анкеты.`);
       setTimeout(() => setSuccessToast(null), 4000);
       return;
     }
 
-    // PASSWORD VALIDATION:
-    const expectedPassword = matchedUser.password || 'pass1234';
-    if (loginPassword.trim() && expectedPassword && loginPassword.trim() !== expectedPassword && expectedPassword !== 'pass1234') {
-      setSuccessToast('❌ Неверный пароль. Пожалуйста, проверьте введённый пароль.');
-      setTimeout(() => setSuccessToast(null), 4000);
-      return;
-    }
+    const safeUser = res.user || {};
+    const userData = normalizeRemoteUser(safeUser);
 
-    // 2FA VERIFICATION CHECK:
-    const is2faActive =
-      localStorage.getItem('app-2fa-enabled') === 'true' ||
-      localStorage.getItem(`app-2fa-${cleanLogin}`) === 'true' ||
-      Boolean(matchedUser?.twoFactorEnabled);
-    if (is2faActive) {
-      setPending2FaLogin({ cleanLogin, loginPassword, matchedUser });
+    const twoFaOn = localStorage.getItem(`app-2fa-${cleanLogin}`) === 'true' || Boolean(safeUser?.twoFactorEnabled);
+    if (twoFaOn) {
+      const secret = localStorage.getItem(`app-2fa-secret-${cleanLogin}`) || '';
+      if (!secret) {
+        setSuccessToast('⚠️ 2FA включён, но секрет не найден на этом устройстве. Войдите с устройства, где настраивали 2FA.');
+        setTimeout(() => setSuccessToast(null), 4500);
+        return;
+      }
+      setPending2FaLogin({ cleanLogin, userData });
       setTwoFactorCode('');
       setTwoFactorError(null);
       setShowTwoFactorModal(true);
       return;
     }
 
-    // EXECUTE AUTHENTICATION
-    const success = login({
-      email: cleanLogin,
-      password: loginPassword,
-      userData: matchedUser,
-    });
-
-    if (success) {
-      setSuccessToast(`✅ Добро пожаловать, ${matchedUser.firstName || matchedUser.name || 'Пользователь'}!`);
-      setTimeout(() => {
-        navigate('/');
-      }, 450);
-    } else {
-      setSuccessToast('❌ Ошибка авторизации. Пользователь не найден.');
-      setTimeout(() => setSuccessToast(null), 3500);
-    }
+    login({ email: cleanLogin, userData });
+    setSuccessToast(`✅ Добро пожаловать, ${userData.firstName || 'Пользователь'}!`);
+    setTimeout(() => {
+      navigate('/');
+    }, 450);
   };
 
   const handleVerify2FaLogin = async (e: React.FormEvent) => {
@@ -229,18 +212,16 @@ export const AuthPage: React.FC = () => {
 
     setTwoFactorVerifying(true);
     setTwoFactorError(null);
-    const isValid = await verifyTOTPCode(totpSecret, twoFactorCode);
+    const secret = pending2FaLogin
+      ? (localStorage.getItem(`app-2fa-secret-${pending2FaLogin.cleanLogin}`) || '')
+      : '';
+    const isValid = await verifyTOTPCode(secret, twoFactorCode);
     setTwoFactorVerifying(false);
 
     if (isValid && pending2FaLogin) {
       setShowTwoFactorModal(false);
-      const user = pending2FaLogin.matchedUser;
-      login({
-        email: pending2FaLogin.cleanLogin,
-        password: pending2FaLogin.loginPassword,
-        userData: user,
-      });
-      setSuccessToast(`✅ 2FA подтверждён! Добро пожаловать, ${user.firstName || user.name || 'Пользователь'}!`);
+      login({ email: pending2FaLogin.cleanLogin, userData: pending2FaLogin.userData });
+      setSuccessToast(`✅ 2FA подтверждён! Добро пожаловать, ${pending2FaLogin.userData.firstName || 'Пользователь'}!`);
       setTimeout(() => {
         navigate('/');
       }, 450);
@@ -256,65 +237,15 @@ export const AuthPage: React.FC = () => {
   const handleSelectGoogleAccount = async (email: string, name: string) => {
     setShowGoogleModal(false);
     const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail) return;
 
-    // Check if user already exists in local registry or remote sheet
-    const existingUsers = JSON.parse(localStorage.getItem('app-users-registry-db') || '[]');
-    let userRecord = existingUsers.find((u: any) => u.email?.toLowerCase() === cleanEmail);
-
-    if (!userRecord) {
-      try {
-        const remoteUsers = await fetchRemoteUsers();
-        const remoteMatch = remoteUsers.find((u: any) => {
-          const uEmail = (u.Email || u.email || '').toString().toLowerCase().trim();
-          return uEmail === cleanEmail;
-        });
-
-        if (remoteMatch) {
-          userRecord = {
-            id: remoteMatch['ID_Пользователя'] || remoteMatch.id || `user_${Date.now()}`,
-            personalId: remoteMatch['Персональный_ID'] || remoteMatch.personalId || 'MED-9402',
-            email: cleanEmail,
-            name: `${remoteMatch['Имя'] || ''} ${remoteMatch['Фамилия'] || ''}`.trim() || name,
-            firstName: remoteMatch['Имя'] || remoteMatch.firstName || 'Пользователь',
-            lastName: remoteMatch['Фамилия'] || remoteMatch.lastName || 'Семья',
-            middleName: remoteMatch['Отчество'] || remoteMatch.middleName || '',
-            familyRole: remoteMatch['Роль_в_семье'] || 'head',
-            birthYear: Number(remoteMatch['Год_рождения']) || 1995,
-            gender: remoteMatch['Пол'] === 'Женский' ? 'female' : 'male',
-            height: Number(remoteMatch['Рост_см']) || 175,
-            weight: Number(remoteMatch['Вес_кг']) || 70,
-            bmi: Number(remoteMatch['ИМТ']) || 22.9,
-            bloodType: remoteMatch['Группа_крови'] || 'A(II) Rh+',
-            policyOMS: remoteMatch['Полис_ОМС'] || '',
-          };
-          existingUsers.push(userRecord);
-          localStorage.setItem('app-users-registry-db', JSON.stringify(existingUsers));
-        }
-      } catch (err) {
-        console.warn('Check remote user on Google Login:', err);
-      }
-    }
-
-    if (userRecord) {
-      const is2faActive =
-        localStorage.getItem('app-2fa-enabled') === 'true' ||
-        localStorage.getItem(`app-2fa-${cleanEmail}`) === 'true' ||
-        Boolean(userRecord?.twoFactorEnabled);
-      if (is2faActive) {
-        setPending2FaLogin({ cleanLogin: cleanEmail, loginPassword: '', matchedUser: userRecord });
-        setTwoFactorCode('');
-        setTwoFactorError(null);
-        setShowTwoFactorModal(true);
-        return;
-      }
-
-      setSuccessToast(`✅ Вход через Google (${email}) выполнен успешно!`);
-      setTimeout(() => {
-        login({ email: cleanEmail, userData: userRecord });
-        navigate('/');
-      }, 450);
+    const { exists } = await checkUser(cleanEmail);
+    if (exists) {
+      setMode('login');
+      setLoginId(cleanEmail);
+      setLoginPassword('');
+      setSuccessToast(`Аккаунт ${cleanEmail} найден. Введите пароль для входа.`);
     } else {
-      // New user: pre-fill questionnaire and require health profile creation
       const parts = name.trim().split(' ');
       setRegFirstName(parts[0] || '');
       setRegLastName(parts.length > 1 ? parts.slice(1).join(' ') : 'Семья');
@@ -322,12 +253,12 @@ export const AuthPage: React.FC = () => {
       setIsGooglePreAuth(true);
       setMode('register');
       setRegStep('form');
-      setSuccessToast(`👋 Google аккаунт (${email}) подтверждён! Заполните анкету для создания личного кабинета.`);
-      setTimeout(() => setSuccessToast(null), 4000);
+      setSuccessToast(`Создайте аккаунт для ${cleanEmail}.`);
     }
+    setTimeout(() => setSuccessToast(null), 4000);
   };
 
-  // Email OTP Registration via Google Apps Script (MailApp.sendEmail)
+  // Registration: form -> server OTP -> verify -> registerUser
   const handleRequestVerificationCode = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!regFirstName.trim() || !regLastName.trim()) {
@@ -337,184 +268,121 @@ export const AuthPage: React.FC = () => {
     }
     const cleanEmail = regEmail.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
-      setSuccessToast('Пожалуйста, укажите корректный Email для получения кода');
+      setSuccessToast('Пожалуйста, укажите корректный Email');
       setTimeout(() => setSuccessToast(null), 3500);
       return;
     }
-
-    if (!isGooglePreAuth && (!regPassword.trim() || regPassword.trim().length < 4)) {
-      setSuccessToast('Пожалуйста, укажите надёжный пароль (минимум 4 символа)');
+    if (!regPassword.trim() || regPassword.trim().length < 4) {
+      setSuccessToast('Укажите надёжный пароль (минимум 4 символа)');
       setTimeout(() => setSuccessToast(null), 3500);
       return;
     }
 
     setIsSendingCode(true);
+    setDuplicatePromptEmail(null);
 
-    // Check duplicate
-    const existing = await findUserByEmail(cleanEmail);
-    if (existing) {
+    const { exists } = await checkUser(cleanEmail);
+    if (exists) {
       setIsSendingCode(false);
       setDuplicatePromptEmail(cleanEmail);
       return;
     }
 
-    // If pre-authenticated via Google, complete registration directly!
-    if (isGooglePreAuth) {
-      const personalId = `MED-${Math.floor(1000 + Math.random() * 9000)}`;
-      const newUserRecord = {
-        id: `user_google_${Date.now()}`,
-        personalId,
-        email: cleanEmail,
-        name: `${regFirstName.trim()} ${regLastName.trim()}`,
-        firstName: regFirstName.trim(),
-        lastName: regLastName.trim(),
-        middleName: regMiddleName.trim(),
-        password: regPassword.trim() || 'google_oauth_verified',
-        birthYear: Number(regBirthYear) || 1995,
-        gender: regGender,
-        height: Number(regHeight) || 175,
-        weight: Number(regWeight) || 70,
-        bmi,
-        bloodType: regBloodType,
-        policyOMS: regPolicyOMS.trim() || '1694 0000 0000 0000',
-        familyRole: 'head' as const,
-        familyName: 'Моя семья',
-        registeredAt: new Date().toISOString(),
-        registeredMethod: 'google',
-      };
+    const passwordHash = await hashPassword(regPassword.trim(), cleanEmail);
+    setPendingRegPasswordHash(passwordHash);
 
-      const existingUsers = JSON.parse(localStorage.getItem('app-users-registry-db') || '[]');
-      existingUsers.push(newUserRecord);
-      localStorage.setItem('app-users-registry-db', JSON.stringify(existingUsers));
-
-      // Append to remote Google Sheets
-      appendUserToRemoteSheet(newUserRecord);
-
-      setIsSendingCode(false);
-      register(newUserRecord);
-      setSuccessToast(`🎉 Личный кабинет создан! Добро пожаловать, ${newUserRecord.firstName}!`);
-      setTimeout(() => {
-        navigate('/');
-      }, 500);
-      return;
-    }
-
-    await dispatchOtpCode(cleanEmail);
-  };
-
-  const dispatchOtpCode = async (cleanEmail: string) => {
-    setIsSendingCode(true);
-    setDuplicatePromptEmail(null);
-    const generatedOtp = Math.floor(100000 + Math.random() * 900000).toString();
-    setVerificationCode(generatedOtp);
-    setCodeError(null);
-
-    try {
-      const scriptUrl = getAppsScriptUrl();
-      const response = await fetch(scriptUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'sendVerificationCode',
-          email: cleanEmail,
-          code: generatedOtp,
-        }),
-      });
-      const data = await response.json();
-      if (!data.success && data.error === 'USER_ALREADY_EXISTS') {
-        setIsSendingCode(false);
-        setDuplicatePromptEmail(cleanEmail);
-        return;
-      }
-    } catch (err: any) {
-      console.warn('Apps Script email dispatch notice:', err);
-    }
-
+    const sendRes = await sendVerificationCode(cleanEmail, 'register');
     setIsSendingCode(false);
-    setCountdown(60);
-    setRegStep('verify');
-    setSuccessToast(`📧 Код подтверждения отправлен на ${cleanEmail}`);
+    if (sendRes && sendRes.success) {
+      setCountdown(60);
+      setRegStep('verify');
+      setCodeError(null);
+      setSuccessToast(`📧 Код подтверждения отправлен на ${cleanEmail}`);
+    } else {
+      setSuccessToast('⚠️ Не удалось отправить код: ' + (sendRes?.message || 'проверьте URL шлюза в Настройках.'));
+      setTimeout(() => setSuccessToast(null), 4000);
+    }
   };
 
   const handleResendCode = async () => {
     const cleanEmail = regEmail.trim().toLowerCase();
-    const generatedOtp = Math.floor(100000 + Math.random() * 900000).toString();
-    setVerificationCode(generatedOtp);
     setCodeError(null);
     setIsSendingCode(true);
-
-    try {
-      const scriptUrl = getAppsScriptUrl();
-      await fetch(scriptUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'sendVerificationCode',
-          email: cleanEmail,
-          code: generatedOtp,
-        }),
-      });
-    } catch (e) {
-      console.warn(e);
-    }
-
+    const sendRes = await sendVerificationCode(cleanEmail, 'register');
     setIsSendingCode(false);
-    setCountdown(60);
-    setSuccessToast(`📧 Новый код отправлен на ${cleanEmail}`);
+    if (sendRes && sendRes.success) {
+      setCountdown(60);
+      setSuccessToast(`📧 Новый код отправлен на ${cleanEmail}`);
+    } else {
+      setSuccessToast('⚠️ Не удалось отправить код.');
+    }
+    setTimeout(() => setSuccessToast(null), 4000);
   };
 
-  const handleVerifyAndRegister = () => {
+  const handleVerifyAndRegister = async () => {
     if (enteredCode.trim().length !== 6) {
       setCodeError('Введите полный 6-значный код безопасности.');
       return;
     }
 
-    if (enteredCode.trim() !== verificationCode) {
-      setCodeError('Неверный код безопасности. Проверьте код из письма или запросите новый.');
+    const cleanEmail = regEmail.trim().toLowerCase();
+    const verifyRes = await verifyCode(cleanEmail, enteredCode.trim());
+    if (!verifyRes || !verifyRes.success) {
+      setCodeError(verifyRes?.message || 'Неверный код безопасности.');
       return;
     }
 
-    const cleanEmail = regEmail.trim().toLowerCase();
-    const personalId = `MED-${Math.floor(1000 + Math.random() * 9000)}`;
-
-    const newUserRecord = {
-      id: `user_${Date.now()}`,
-      personalId,
+    const res = await registerUserRemote({
       email: cleanEmail,
-      name: `${regFirstName.trim()} ${regLastName.trim()}`,
+      passwordHash: pendingRegPasswordHash,
       firstName: regFirstName.trim(),
       lastName: regLastName.trim(),
       middleName: regMiddleName.trim(),
-      password: regPassword.trim() || 'pass1234',
       birthYear: Number(regBirthYear) || 1995,
       gender: regGender,
       height: Number(regHeight) || 175,
       weight: Number(regWeight) || 70,
       bmi,
       bloodType: regBloodType,
-      policyOMS: regPolicyOMS.trim() || '1694 0000 0000 0000',
+      policyOMS: regPolicyOMS.trim(),
+    });
+
+    if (!res || !res.success) {
+      if (res?.error === 'USER_ALREADY_EXISTS') {
+        setDuplicatePromptEmail(cleanEmail);
+        setRegStep('form');
+      } else {
+        setSuccessToast('❌ Ошибка регистрации: ' + (res?.message || 'нет соединения с сервером.'));
+        setTimeout(() => setSuccessToast(null), 4000);
+      }
+      return;
+    }
+
+    const u = res.user || {};
+    const profile = {
+      id: u.ID_Пользователя || `user_${Date.now()}`,
+      personalId: res.personalId || u.Персональный_ID || '',
+      firstName: regFirstName.trim(),
+      lastName: regLastName.trim(),
+      middleName: regMiddleName.trim(),
+      email: cleanEmail,
+      birthYear: Number(regBirthYear) || 1995,
+      gender: regGender,
+      height: Number(regHeight) || 175,
+      weight: Number(regWeight) || 70,
+      bmi,
+      bloodType: regBloodType,
+      policyOMS: regPolicyOMS.trim(),
       familyRole: 'head' as const,
       familyName: 'Моя семья',
-      registeredAt: new Date().toISOString(),
-      registeredMethod: 'email_otp',
     };
 
-    // Save to local registry
-    const existingUsers = JSON.parse(localStorage.getItem('app-users-registry-db') || '[]');
-    existingUsers.push(newUserRecord);
-    localStorage.setItem('app-users-registry-db', JSON.stringify(existingUsers));
-
-    // Append to remote Google Sheets table 'users'
-    appendUserToRemoteSheet(newUserRecord);
-
-    register(newUserRecord);
-    setSuccessToast(`🎉 Email подтвержден! Добро пожаловать, ${newUserRecord.firstName}!`);
-    setTimeout(() => {
-      navigate('/');
-    }, 500);
+    register(profile);
+    setSuccessToast(`🎉 Личный кабинет создан! Добро пожаловать, ${regFirstName.trim()}!`);
+    setTimeout(() => navigate('/'), 500);
   };
 
-  // Password Recovery Handlers
+  // Password Recovery Handlers (server OTP)
   const handleSendResetCode = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanEmail = resetEmail.trim().toLowerCase();
@@ -526,46 +394,29 @@ export const AuthPage: React.FC = () => {
     setIsResetting(true);
     setResetError(null);
 
-    // Verify user exists in local DB or remote sheet
-    const existing = await findUserByEmail(cleanEmail);
-    if (!existing) {
-      const isDemo = knownAdultRegistry.find(u => u.email.toLowerCase() === cleanEmail);
-      if (!isDemo) {
-        setIsResetting(false);
-        setResetError(`Пользователь с адресом «${cleanEmail}» не найден в системе. Пожалуйста, пройдите регистрацию.`);
-        return;
-      }
+    const { exists } = await checkUser(cleanEmail);
+    if (!exists) {
+      setIsResetting(false);
+      setResetError(`Пользователь с адресом «${cleanEmail}» не найден в системе. Пожалуйста, пройдите регистрацию.`);
+      return;
     }
 
-    const generatedOtp = Math.floor(100000 + Math.random() * 900000).toString();
-    setResetCode(generatedOtp);
-
-    try {
-      const res = await sendPasswordResetOtp(cleanEmail, generatedOtp);
-      if (!res.success && res.error === 'USER_NOT_FOUND') {
-        setIsResetting(false);
-        setResetError(`Пользователь «${cleanEmail}» не найден в базе Google Таблицы.`);
-        return;
-      }
-    } catch (err: any) {
-      console.warn('sendPasswordResetOtp notice:', err);
-    }
-
+    const res = await sendVerificationCode(cleanEmail, 'reset_password');
     setIsResetting(false);
-    setResetCountdown(60);
-    setResetStep('verify');
-    setSuccessToast(`📧 Код для восстановления отправлен на ${cleanEmail}`);
-    setTimeout(() => setSuccessToast(null), 4000);
+    if (res && res.success) {
+      setResetCountdown(60);
+      setResetStep('verify');
+      setSuccessToast(`📧 Код для восстановления отправлен на ${cleanEmail}`);
+      setTimeout(() => setSuccessToast(null), 4000);
+    } else {
+      setResetError(res?.message || 'Не удалось отправить код.');
+    }
   };
 
   const handleConfirmPasswordReset = async (e: React.FormEvent) => {
     e.preventDefault();
     if (resetEnteredCode.trim().length !== 6) {
       setResetError('Введите полный 6-значный код безопасности.');
-      return;
-    }
-    if (resetEnteredCode.trim() !== resetCode) {
-      setResetError('Неверный код безопасности. Проверьте код из письма или запросите новый.');
       return;
     }
     if (!resetNewPassword.trim() || resetNewPassword.trim().length < 4) {
@@ -580,49 +431,33 @@ export const AuthPage: React.FC = () => {
     setIsResetting(true);
     setResetError(null);
     const cleanEmail = resetEmail.trim().toLowerCase();
-
-    // 1. Update in local registry
-    try {
-      const localUsers = JSON.parse(localStorage.getItem('app-users-registry-db') || '[]');
-      const targetUser = localUsers.find((u: any) => u.email?.toLowerCase() === cleanEmail);
-      if (targetUser) {
-        targetUser.password = resetNewPassword.trim();
-        localStorage.setItem('app-users-registry-db', JSON.stringify(localUsers));
-      }
-      const curProfile = JSON.parse(localStorage.getItem('app-user-profile') || '{}');
-      if (curProfile.email && curProfile.email.toLowerCase() === cleanEmail) {
-        curProfile.password = resetNewPassword.trim();
-        localStorage.setItem('app-user-profile', JSON.stringify(curProfile));
-      }
-    } catch (e) {
-      console.warn('Local password update error:', e);
-    }
-
-    // 2. Update in remote Google Apps Script sheet
-    try {
-      await resetRemoteUserPassword(cleanEmail, resetNewPassword.trim());
-    } catch (err) {
-      console.warn('Remote password update error:', err);
-    }
-
+    const newHash = await hashPassword(resetNewPassword.trim(), cleanEmail);
+    const res = await verifyCodeAndResetPassword(cleanEmail, resetEnteredCode.trim(), newHash);
     setIsResetting(false);
-    setSuccessToast('🎉 Пароль успешно обновлён! Выполните вход с новым паролем.');
-    setMode('login');
-    setLoginId(cleanEmail);
-    setLoginPassword(resetNewPassword.trim());
-    setTimeout(() => setSuccessToast(null), 5000);
+
+    if (res && res.success) {
+      setSuccessToast('🎉 Пароль успешно обновлён! Выполните вход с новым паролем.');
+      setMode('login');
+      setLoginId(cleanEmail);
+      setLoginPassword('');
+      setTimeout(() => setSuccessToast(null), 5000);
+    } else {
+      setResetError(res?.message || 'Не удалось обновить пароль.');
+    }
   };
 
   const handleResendResetCode = async () => {
     const cleanEmail = resetEmail.trim().toLowerCase();
-    const generatedOtp = Math.floor(100000 + Math.random() * 900000).toString();
-    setResetCode(generatedOtp);
     setResetError(null);
     setIsResetting(true);
-    await sendPasswordResetOtp(cleanEmail, generatedOtp);
+    const res = await sendVerificationCode(cleanEmail, 'reset_password');
     setIsResetting(false);
-    setResetCountdown(60);
-    setSuccessToast(`📧 Новый код отправлен на ${cleanEmail}`);
+    if (res && res.success) {
+      setResetCountdown(60);
+      setSuccessToast(`📧 Новый код отправлен на ${cleanEmail}`);
+    } else {
+      setResetError(res?.message || 'Не удалось отправить код.');
+    }
     setTimeout(() => setSuccessToast(null), 3000);
   };
 
@@ -809,22 +644,38 @@ export const AuthPage: React.FC = () => {
               </button>
             </div>
 
-            {/* Presentation Showcase Launcher */}
+            {/* BYOD: подключение собственной Google Таблицы */}
             <div className="pt-2 border-t border-gray-100 dark:border-gray-800">
-              <button
-                type="button"
-                onClick={() => {
-                  loadDemoData();
-                  navigate('/');
-                }}
-                className="w-full py-2.5 px-3 rounded-2xl bg-gradient-to-r from-purple-50 to-indigo-50 dark:from-purple-950/40 dark:to-indigo-950/40 border border-purple-200/70 dark:border-purple-800/60 flex items-center justify-center gap-2 hover:bg-purple-100/50 transition-all text-xs font-bold text-purple-900 dark:text-purple-200 active:scale-98"
+              <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1.5">
+                Подключить свою базу (BYOD)
+              </p>
+              <a
+                href={TEMPLATE_SHEET_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="block w-full py-2 px-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs font-bold text-center hover:bg-emerald-100 transition-all"
               >
-                <Sparkles size={14} className="text-purple-600" />
-                <span>Запустить демо-презентацию проекта</span>
-              </button>
-              <span className="text-[10px] text-gray-400 block text-center mt-1">
-                Для публичной демонстрации возможностей хаба гостям
-              </span>
+                Открыть шаблон Google Таблицы ↗
+              </a>
+              <div className="mt-2 flex gap-1.5">
+                <input
+                  type="text"
+                  value={byodUrl}
+                  onChange={(e) => setByodUrl(e.target.value)}
+                  placeholder="https://script.google.com/macros/s/.../exec"
+                  className="flex-1 px-2.5 py-2 text-[11px] rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-[#1a202c] font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={handleCheckGateway}
+                  className="px-3 py-2 bg-purple-700 text-white rounded-xl text-[11px] font-bold"
+                >
+                  Проверить
+                </button>
+              </div>
+              {byodStatus && (
+                <p className="text-[10px] text-gray-500 dark:text-gray-400 mt-1">{byodStatus}</p>
+              )}
             </div>
           </div>
         )}
@@ -946,24 +797,6 @@ export const AuthPage: React.FC = () => {
                 <ArrowRight size={14} />
               </button>
             </form>
-
-            {/* Presentation Showcase Launcher */}
-            <div className="pt-2 border-t border-gray-100 dark:border-gray-800">
-              <button
-                type="button"
-                onClick={() => {
-                  loadDemoData();
-                  navigate('/');
-                }}
-                className="w-full py-2.5 px-3 rounded-2xl bg-gradient-to-r from-purple-50 to-indigo-50 dark:from-purple-950/40 dark:to-indigo-950/40 border border-purple-200/70 dark:border-purple-800/60 flex items-center justify-center gap-2 hover:bg-purple-100/50 transition-all text-xs font-bold text-purple-900 dark:text-purple-200 active:scale-98"
-              >
-                <Sparkles size={14} className="text-purple-600" />
-                <span>Запустить демо-презентацию проекта</span>
-              </button>
-              <span className="text-[10px] text-gray-400 block text-center mt-1">
-                Для публичной демонстрации возможностей хаба
-              </span>
-            </div>
           </div>
         )}
 
@@ -1231,7 +1064,7 @@ export const AuthPage: React.FC = () => {
                   value={regPassword}
                   onChange={(e) => setRegPassword(e.target.value)}
                   placeholder="Минимум 4 символа"
-                  required={!isGooglePreAuth}
+                  required
                   className="w-full px-3 py-1.5 text-xs rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-[#1a202c] text-gray-900 dark:text-white"
                 />
               </div>
@@ -1387,7 +1220,16 @@ export const AuthPage: React.FC = () => {
                         const filtered = local.filter((u: any) => u.email?.toLowerCase() !== target);
                         localStorage.setItem('app-users-registry-db', JSON.stringify(filtered));
                       } catch {}
-                      await dispatchOtpCode(target);
+                      const sendRes = await sendVerificationCode(target, 'register');
+                      setIsSendingCode(false);
+                      if (sendRes && sendRes.success) {
+                        setCountdown(60);
+                        setRegStep('verify');
+                        setSuccessToast(`📧 Новый код отправлен на ${target}`);
+                      } else {
+                        setSuccessToast('⚠️ Не удалось отправить код.');
+                        setTimeout(() => setSuccessToast(null), 4000);
+                      }
                     }}
                     className="flex-1 py-1.5 px-2.5 bg-amber-100 dark:bg-amber-900/60 hover:bg-amber-200 text-amber-900 dark:text-amber-200 rounded-xl text-xs font-bold transition-all border border-amber-300 dark:border-amber-700"
                   >
@@ -1412,8 +1254,6 @@ export const AuthPage: React.FC = () => {
               <span>
                 {isSendingCode
                   ? 'Проверка и отправка...'
-                  : isGooglePreAuth
-                  ? 'Завершить регистрацию (Google ID)'
                   : 'Получить 6-значный код на email'}
               </span>
             </button>
@@ -1455,7 +1295,6 @@ export const AuthPage: React.FC = () => {
                 type="text"
                 maxLength={6}
                 value={enteredCode}
-                data-verification-code={verificationCode}
                 onChange={(e) => {
                   const val = e.target.value.replace(/\D/g, '').slice(0, 6);
                   setEnteredCode(val);
@@ -1626,31 +1465,11 @@ export const AuthPage: React.FC = () => {
             </div>
 
             <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-2.5 mb-3">
-              Выберите демонстрационный профиль или авторизуйтесь под личным Google-аккаунтом:
+              Авторизуйтесь под личным Google-аккаунтом:
             </p>
 
             <div className="space-y-2">
-              {/* Option 1: Presentation Demo User */}
-              <button
-                type="button"
-                onClick={() => handleSelectGoogleAccount('demo.family@gmail.com', 'Алексей Иванов')}
-                className="w-full p-2.5 rounded-2xl border border-purple-200 dark:border-purple-800/60 bg-purple-50/50 dark:bg-purple-950/40 hover:bg-purple-100/60 flex items-center justify-between transition-all text-left"
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-xl bg-purple-700 text-white font-black text-xs flex items-center justify-center flex-shrink-0">
-                    АИ
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-xs font-bold text-gray-900 dark:text-white truncate">Алексей Иванов</p>
-                    <p className="text-[10px] text-gray-500 truncate">demo.family@gmail.com</p>
-                  </div>
-                </div>
-                <span className="text-[9px] font-black text-purple-700 dark:text-purple-300 bg-purple-100 dark:bg-purple-900/60 px-2 py-0.5 rounded-full flex-shrink-0 ml-1">
-                  Демо-тур
-                </span>
-              </button>
-
-              {/* Option 2: Enter own Google account */}
+              {/* Enter own Google account */}
               {!isEnteringCustom ? (
                 <button
                   type="button"
@@ -1668,7 +1487,7 @@ export const AuthPage: React.FC = () => {
                       type="text"
                       value={customGoogleName}
                       onChange={(e) => setCustomGoogleName(e.target.value)}
-                      placeholder="Например: Ильнар Ямаев"
+                      placeholder="Например: Иван Петров"
                       className="w-full px-2.5 py-1.5 text-xs rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-[#161b26] font-bold"
                     />
                   </div>
