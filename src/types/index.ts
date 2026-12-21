@@ -44,6 +44,24 @@ export interface Expense {
   receiptImage?: string;
 }
 
+export type MealType = 'breakfast' | 'lunch' | 'dinner' | 'snack';
+
+export interface Meal {
+  id: string;              // ID_Записи
+  date: string;            // YYYY-MM-DD
+  time: string;            // HH:mm
+  personalId?: string;     // Персональный_ID
+  memberName?: string;     // Член_семьи
+  mealType: MealType;      // Прием_пищи
+  dishes: string;          // Блюда
+  weightGrams: number;     // Вес_г
+  calories: number;        // Ккал
+  proteinGrams: number;    // Белки_г
+  fatGrams: number;        // Жиры_г
+  carbsGrams: number;      // Углеводы_г
+  aiComment?: string;      // Комментарий_ИИ
+}
+
 export interface Doctor {
   id: string;
   name: string;

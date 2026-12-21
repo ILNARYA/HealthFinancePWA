@@ -3,14 +3,13 @@ import { useSearchParams } from 'react-router-dom';
 import {
   Upload, AlertTriangle, CheckCircle2,
   XCircle, ShieldAlert, Sparkles, Loader2,
-  FileCheck2, Moon, Sun, Lock, Users, Bot,
+  FileCheck2, Moon, Sun, Lock, Users,
   Layers, BarChart3, FileText, Plus, KeyRound
 } from 'lucide-react';
 import type { AnalysisResult, Biomarker, BiomarkerCategory, HealthScore } from '../types';
 import { useTheme } from '../context/ThemeContext';
 import { useFamily } from '../context/FamilyContext';
 import { FamilySwitcherModal } from '../components/family/FamilySwitcherModal';
-import { AiDoctorModal } from '../components/ai/AiDoctorModal';
 import HealthIndex from '../components/dashboard/HealthIndex';
 import BiomarkerRangeChart from '../components/dashboard/BiomarkerRangeChart';
 import { CustomSelect } from '../components/common/CustomSelect';
@@ -89,7 +88,6 @@ const AnalysesPage: React.FC = () => {
   const isNewUser = !result || !result.biomarkers || result.biomarkers.length === 0;
 
   const [showFamilyModal, setShowFamilyModal] = useState(false);
-  const [showAiDoctor, setShowAiDoctor] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [showManualForm, setShowManualForm] = useState(false);
   const [searchParams] = useSearchParams();
@@ -311,13 +309,6 @@ const AnalysesPage: React.FC = () => {
             Загрузка бланков и консультация ИИ
           </p>
         </div>
-        <button
-          onClick={() => setShowAiDoctor(true)}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-purple-100 dark:bg-purple-950/80 hover:bg-purple-200 text-purple-700 dark:text-purple-300 text-xs font-bold border border-purple-200 dark:border-purple-800 active:scale-95 transition-all shadow-xs flex-shrink-0"
-        >
-          <Bot size={14} />
-          <span>Спросить ИИ</span>
-        </button>
       </div>
 
       {/* Sub-tab Navigation: Upload / Clinical Charts */}
@@ -702,13 +693,6 @@ const AnalysesPage: React.FC = () => {
         onClose={() => setShowFamilyModal(false)}
       />
 
-      {/* AI Doctor Assistant Modal */}
-      <AiDoctorModal
-        isOpen={showAiDoctor}
-        onClose={() => setShowAiDoctor(false)}
-        biomarkers={result?.biomarkers || []}
-        clinicalSummary={result?.summary || ''}
-      />
     </div>
   );
 };

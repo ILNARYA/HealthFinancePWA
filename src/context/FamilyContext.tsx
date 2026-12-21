@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import type { FamilyMember, UserProfile, FamilyInvite } from '../types';
+import type { FamilyMember, UserProfile, FamilyInvite, Meal } from '../types';
 import {
   DEFAULT_APPS_SCRIPT_URL,
   getAppsScriptUrl,
@@ -8,7 +8,10 @@ import {
   syncExpenseRemote,
   deleteExpenseRemote as deleteExpenseRemoteApi,
   syncBiomarkersRemote,
+  syncMealRemote,
+  deleteMealRemote as deleteMealRemoteApi,
 } from '../config/api';
+import { mealTypeFromLabel } from '../utils/nutrition';
 
 export interface GoogleAccountInfo {
   connected: boolean;
@@ -90,6 +93,8 @@ interface FamilyContextType {
   pushExpense: (data: Record<string, unknown>) => Promise<any>;
   deleteExpenseRemote: (id: string) => Promise<any>;
   pushBiomarkers: (items: Record<string, unknown>[]) => Promise<any>;
+  pushMeal: (data: Record<string, unknown>) => Promise<any>;
+  deleteMealRemote: (id: string) => Promise<any>;
 }
 
 export const emptyUserProfile: UserProfile = {
@@ -119,6 +124,7 @@ const USER_DATA_KEYS = [
   'app-active-member-id', 'app-expenses-list', 'app-last-analysis', 'app-users-registry-db',
   'app-pin-code', 'app-pin-enabled', 'app-2fa-enabled', 'app-privacy-mode', 'app-view-scope',
   'app-google-account', 'app-last-sync-time', 'app-is-authenticated', 'app-is-demo', 'app-gemini-api-key',
+  'app-meals-list', 'app-doctor-chat',
 ];
 
 /**
@@ -639,6 +645,36 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     } catch {}
   };
 
+  const mergeMeals = (remote: any[]) => {
+    try {
+      const local: Meal[] = JSON.parse(localStorage.getItem('app-meals-list') || '[]');
+      const map = new Map<string, Meal>();
+      local.forEach((m) => {
+        if (m && m.id) map.set(String(m.id), m);
+      });
+      remote.forEach((r: any) => {
+        const id = String(r['ID_Записи'] || r.id || '');
+        if (!id) return;
+        map.set(id, {
+          id,
+          date: String(r['Дата'] || new Date().toISOString().split('T')[0]),
+          time: String(r['Время'] || ''),
+          personalId: r['Персональный_ID'] ? String(r['Персональный_ID']) : undefined,
+          memberName: r['Член_семьи'] ? String(r['Член_семьи']) : undefined,
+          mealType: mealTypeFromLabel(String(r['Прием_пищи'] || '')),
+          dishes: String(r['Блюда'] || ''),
+          weightGrams: Number(r['Вес_г'] || 0),
+          calories: Number(r['Ккал'] || 0),
+          proteinGrams: Number(r['Белки_г'] || 0),
+          fatGrams: Number(r['Жиры_г'] || 0),
+          carbsGrams: Number(r['Углеводы_г'] || 0),
+          aiComment: r['Комментарий_ИИ'] ? String(r['Комментарий_ИИ']) : undefined,
+        });
+      });
+      localStorage.setItem('app-meals-list', JSON.stringify(Array.from(map.values())));
+    } catch {}
+  };
+
   const syncWithGoogleSheets = async (): Promise<boolean> => {
     const now = Date.now();
     setLastSyncTime(now);
@@ -655,6 +691,7 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (res && res.success) {
           if (Array.isArray(res.expenses)) mergeExpenses(res.expenses);
           if (Array.isArray(res.biomarkers)) localStorage.setItem('app-biomarkers-list', JSON.stringify(res.biomarkers));
+          if (Array.isArray(res.meals)) mergeMeals(res.meals);
           setGoogleAccount((prev) => ({ ...prev, lastSynced: 'Только что (pullAll)' }));
           return true;
         }
@@ -681,6 +718,16 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const pushBiomarkers = (items: Record<string, unknown>[]) => {
     if (!familyId) return Promise.resolve({ success: false, error: 'FAMILY_REQUIRED' });
     return withSyncLock(() => syncBiomarkersRemote(familyId, items));
+  };
+
+  const pushMeal = (data: Record<string, unknown>) => {
+    if (!familyId) return Promise.resolve({ success: false, error: 'FAMILY_REQUIRED' });
+    return withSyncLock(() => syncMealRemote(familyId, data));
+  };
+
+  const deleteMealRemote = (id: string) => {
+    if (!familyId) return Promise.resolve({ success: false, error: 'FAMILY_REQUIRED' });
+    return withSyncLock(() => deleteMealRemoteApi(familyId, id));
   };
 
   const login = (credentials?: { email?: string; personalId?: string; password?: string; userData?: any }): boolean => {
@@ -952,6 +999,8 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         pushExpense,
         deleteExpenseRemote,
         pushBiomarkers,
+        pushMeal,
+        deleteMealRemote,
         appsScriptUrl,
         setAppsScriptUrl,
         googleSheetUrl,

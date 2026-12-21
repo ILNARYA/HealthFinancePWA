@@ -5,6 +5,8 @@ import DashboardPage from './pages/DashboardPage';
 import AnalysesPage from './pages/AnalysesPage';
 import FinancesPage from './pages/FinancesPage';
 import SettingsPage from './pages/SettingsPage';
+import NutritionPage from './pages/NutritionPage';
+import DoctorPage from './pages/DoctorPage';
 import { ThemeProvider } from './context/ThemeContext';
 import { FamilyProvider, useFamily } from './context/FamilyContext';
 import { PinLockModal } from './components/security/PinLockModal';
@@ -38,6 +40,8 @@ const AppContent: React.FC = () => {
           <Route path="/" element={<DashboardPage />} />
           <Route path="/analyses" element={<AnalysesPage />} />
           <Route path="/finances" element={<FinancesPage />} />
+          <Route path="/nutrition" element={<NutritionPage />} />
+          <Route path="/doctor" element={<DoctorPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

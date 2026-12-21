@@ -4,11 +4,10 @@ import HealthIndex from '../components/dashboard/HealthIndex';
 import BiomarkerCard from '../components/dashboard/BiomarkerCard';
 import SpendingSummary from '../components/dashboard/SpendingSummary';
 import type { HealthScore, Expense, AnalysisResult } from '../types';
-import { Activity, Sparkles, Moon, Sun, BarChart3, Lock, Users, EyeOff, Bot, FileUp, Receipt } from 'lucide-react';
+import { Activity, Sparkles, Moon, Sun, BarChart3, Lock, Users, EyeOff, FileUp, Receipt, Utensils } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import { useFamily } from '../context/FamilyContext';
 import { FamilySwitcherModal } from '../components/family/FamilySwitcherModal';
-import { AiDoctorModal } from '../components/ai/AiDoctorModal';
 import { ReceiptScannerModal } from '../components/finances/ReceiptScannerModal';
 import { generateMonthOptions, currentMonthId } from '../utils/months';
 
@@ -27,7 +26,6 @@ const DashboardPage: React.FC = () => {
   const monthOptions = React.useMemo(() => generateMonthOptions(12), []);
   const [selectedMonthId, setSelectedMonthId] = useState<string>(monthOptions[0]?.id || currentMonthId());
   const [showFamilyModal, setShowFamilyModal] = useState(false);
-  const [showAiModal, setShowAiModal] = useState(false);
   const [showReceiptScanner, setShowReceiptScanner] = useState(false);
   const [expensesVersion, setExpensesVersion] = useState(0);
   const { isDark, toggleTheme } = useTheme();
@@ -200,14 +198,14 @@ const DashboardPage: React.FC = () => {
         </button>
 
         <button
-          onClick={() => setShowAiModal(true)}
+          onClick={() => navigate('/nutrition')}
           className="p-2.5 rounded-2xl bg-white dark:bg-[#161b26] border border-purple-100/60 dark:border-purple-500/20 shadow-xs flex flex-col items-center justify-center gap-1 active:scale-95 transition-all hover:border-purple-300 group"
-          title="Консультация с ИИ-Врачом"
+          title="Дневник питания и КБЖУ"
         >
-          <div className="w-8 h-8 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 flex items-center justify-center group-hover:scale-105 transition-transform">
-            <Bot size={16} />
+          <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 flex items-center justify-center group-hover:scale-105 transition-transform">
+            <Utensils size={16} />
           </div>
-          <span className="text-[10px] font-bold text-gray-700 dark:text-gray-300">ИИ-Врач</span>
+          <span className="text-[10px] font-bold text-gray-700 dark:text-gray-300">Питание</span>
         </button>
 
         <button
@@ -330,12 +328,6 @@ const DashboardPage: React.FC = () => {
       <FamilySwitcherModal
         isOpen={showFamilyModal}
         onClose={() => setShowFamilyModal(false)}
-      />
-
-      {/* AI Doctor Modal */}
-      <AiDoctorModal
-        isOpen={showAiModal}
-        onClose={() => setShowAiModal(false)}
       />
 
       {/* Quick Receipt Scanner Modal */}

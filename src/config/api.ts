@@ -232,12 +232,21 @@ export async function syncBiomarkersRemote(familyId: string, items: Record<strin
   return postAction({ action: 'syncBiomarkers', familyId, items });
 }
 
+export async function syncMealRemote(familyId: string, data: Record<string, unknown>): Promise<any> {
+  return postAction({ action: 'syncMeal', familyId, data });
+}
+
+export async function deleteMealRemote(familyId: string, id: string): Promise<any> {
+  return postAction({ action: 'deleteMeal', familyId, id });
+}
+
 // === Gemini relay (ключ берётся на сервере, не передаётся с клиента) ===
 
 export async function parseDocument(
-  mode: 'receipt' | 'analysis',
+  mode: 'receipt' | 'analysis' | 'food' | 'nutrition_review',
   imageBase64: string,
   mimeType: string,
+  context?: Record<string, unknown>,
 ): Promise<any> {
   const url = getAppsScriptUrl();
   if (!url) return { success: false, error: 'NO_GATEWAY', message: 'Не настроен URL шлюза Apps Script.' };
@@ -249,7 +258,7 @@ export async function parseDocument(
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ action: 'parseDocument', mode, image: imageBase64, mimeType }),
+      body: JSON.stringify({ action: 'parseDocument', mode, image: imageBase64, mimeType, context }),
       signal: controller.signal,
     });
     return await res.json();

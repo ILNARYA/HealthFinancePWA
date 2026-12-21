@@ -153,7 +153,8 @@ const SHEET_NAMES = {
   BIOMARKERS: 'Анализы_и_Биомаркеры',
   EXPENSES: 'Медицинские_Расходы',
   SCORES: 'Индекс_Здоровья_Сводка',
-  INVITES: 'Семейные_Инвайты'
+  INVITES: 'Семейные_Инвайты',
+  MEALS: 'Дневник_Питания'
 };
 
 function resolveSheet(ss, key) {
@@ -163,7 +164,8 @@ function resolveSheet(ss, key) {
     'biomarkers': ['Анализы_и_Биомаркеры', 'biomarkers', 'Biomarkers'],
     'scores': ['Индекс_Здоровья_Сводка', 'scores', 'Scores'],
     'invites': ['Семейные_Инвайты', 'invites', 'Invites'],
-    'codes': ['Коды_Верификации', 'codes', 'Codes']
+    'codes': ['Коды_Верификации', 'codes', 'Codes'],
+    'meals': ['Дневник_Питания', 'meals', 'Meals']
   };
   var candidates = nameMap[key] || [key];
   for (var i = 0; i < candidates.length; i++) {
@@ -173,24 +175,122 @@ function resolveSheet(ss, key) {
   return getOrCreateSheet(ss, candidates[0]);
 }
 
+/**
+ * Нормализация имени колонки: удаление BOM, схлопывание лишних пробелов,
+ * trim и приведение к нижнему регистру. Используется для надёжного сравнения заголовков.
+ */
+function normalizeHeaderName(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/^\ufeff/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Безопасная миграция заголовков листа при обновлении скрипта.
+ * 1. Нормализует существующую 1-ю строку.
+ * 2. Если справа есть дублирующиеся колонки (то же нормализованное имя, что и левее) —
+ *    переносит их непустые значения в основную (левую) колонку и удаляет дублирующий столбец.
+ * 3. Добавляет в конец 1-й строки только те expectedHeaders, которых ещё нет на листе.
+ */
+function syncSheetHeaders(sheet, expectedHeaders) {
+  if (!expectedHeaders || expectedHeaders.length === 0) return;
+
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+
+  // Пустой лист: просто записываем заголовки.
+  if (lastRow === 0 || lastCol === 0) {
+    sheet.appendRow(expectedHeaders.slice());
+    var hdr = sheet.getRange(1, 1, 1, expectedHeaders.length);
+    hdr.setFontWeight('bold');
+    hdr.setBackground('#f3e8ff');
+    hdr.setFontColor('#581c87');
+    return;
+  }
+
+  var headerValues = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  var normalized = [];
+  for (var i = 0; i < headerValues.length; i++) normalized.push(normalizeHeaderName(headerValues[i]));
+
+  // Определяем колонки-дубликаты (правое вхождение уже встреченного имени).
+  var keepMap = {};
+  var duplicateIndices = [];
+  for (var j = 0; j < normalized.length; j++) {
+    var n = normalized[j];
+    if (n === '') continue;
+    if (Object.prototype.hasOwnProperty.call(keepMap, n)) {
+      duplicateIndices.push(j);
+    } else {
+      keepMap[n] = j;
+    }
+  }
+
+  // Переносим непустые значения из дублирующих колонок в основную колонку.
+  if (duplicateIndices.length > 0) {
+    var numRows = sheet.getLastRow();
+    var values = sheet.getRange(1, 1, numRows, lastCol).getValues();
+    for (var d = 0; d < duplicateIndices.length; d++) {
+      var dupCol = duplicateIndices[d];
+      var n2 = normalized[dupCol];
+      var primaryCol = keepMap[n2];
+      for (var r = 1; r < values.length; r++) {
+        var pv = values[r][primaryCol];
+        var dv = values[r][dupCol];
+        if ((pv === '' || pv === null || pv === undefined) && dv !== '' && dv !== null && dv !== undefined) {
+          values[r][primaryCol] = dv;
+        }
+      }
+    }
+    sheet.getRange(1, 1, numRows, lastCol).setValues(values);
+
+    // Удаляем дублирующие колонки справа налево.
+    duplicateIndices.sort(function (a, b) { return b - a; });
+    for (var dd = 0; dd < duplicateIndices.length; dd++) {
+      sheet.deleteColumn(duplicateIndices[dd] + 1);
+    }
+
+    lastCol = sheet.getLastColumn();
+    headerValues = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    normalized = [];
+    for (var k = 0; k < headerValues.length; k++) normalized.push(normalizeHeaderName(headerValues[k]));
+  }
+
+  // Добавляем только отсутствующие expectedHeaders.
+  var seen = {};
+  for (var m = 0; m < normalized.length; m++) {
+    if (normalized[m] !== '') seen[normalized[m]] = true;
+  }
+  var missing = [];
+  for (var e = 0; e < expectedHeaders.length; e++) {
+    var en = normalizeHeaderName(expectedHeaders[e]);
+    if (en === '') continue;
+    if (Object.prototype.hasOwnProperty.call(seen, en)) continue;
+    missing.push(expectedHeaders[e]);
+    seen[en] = true;
+  }
+  if (missing.length > 0) {
+    sheet.getRange(1, lastCol + 1, 1, missing.length).setValues([missing]);
+  }
+}
+
 function getOrCreateSheet(ss, name, headers) {
   var sheet = ss.getSheetByName(name);
   if (!sheet) {
     sheet = ss.insertSheet(name);
-    if (headers && headers.length > 0) {
-      sheet.appendRow(headers);
-      var headerRange = sheet.getRange(1, 1, 1, headers.length);
-      headerRange.setFontWeight('bold');
-      headerRange.setBackground('#f3e8ff');
-      headerRange.setFontColor('#581c87');
-    }
+  }
+  // Заголовки синхронизируются идемпотентно: на существующем листе ничего не дублируется.
+  if (headers && headers.length > 0) {
+    syncSheetHeaders(sheet, headers);
   }
   return sheet;
 }
 
 function initializeAllSheets(ss) {
-  // getOrCreateSheet only appends headers when a sheet does NOT yet exist,
-  // so existing user data is never overwritten on subsequent runs.
+  // getOrCreateSheet идемпотентно синхронизирует заголовки (syncSheetHeaders):
+  // на существующем листе дубли не создаются, а отсутствующие колонки добавляются справа.
   getOrCreateSheet(ss, SHEET_NAMES.USERS, [
     'ID_Пользователя', 'Персональный_ID', 'Фамилия', 'Имя', 'Отчество', 'Роль_в_семье',
     'Email', 'Год_рождения', 'Пол', 'Рост_см', 'Вес_кг', 'ИМТ', 'Группа_крови', 'Полис_ОМС', 'Дата_регистрации', 'Пароль_Hash', 'TOTP_Secret'
@@ -215,6 +315,10 @@ function initializeAllSheets(ss) {
   getOrCreateSheet(ss, SHEET_NAMES.INVITES, [
     'ID', 'Кому_ID', 'От_Кого_ID', 'Роль', 'Статус', 'Дата'
   ]);
+  getOrCreateSheet(ss, SHEET_NAMES.MEALS, [
+    'ID_Записи', 'Дата', 'Время', 'Персональный_ID', 'Член_семьи', 'Прием_пищи',
+    'Блюда', 'Вес_г', 'Ккал', 'Белки_г', 'Жиры_г', 'Углеводы_г', 'Комментарий_ИИ'
+  ]);
   getOrCreateSheet(ss, 'Логи_API', [
     'Дата_и_Время', 'Action', 'Email', 'IP', 'Статус'
   ]);
@@ -236,10 +340,15 @@ function appendRecordToSheet(sheet, record) {
   }
   var headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
   var row = headers.map(function(h) {
-    var cleanHeader = h ? h.toString().trim().replace(/^\ufeff/, '') : '';
-    if (record[cleanHeader] !== undefined) return record[cleanHeader];
+    var cleanHeader = normalizeHeaderName(h);
+    if (cleanHeader === '') return '';
+    // Строгое сопоставление по нормализованному имени существующего заголовка.
+    // Новые колонки «на лету» не создаются: у листа уже есть строка заголовков.
+    if (Object.prototype.hasOwnProperty.call(record, String(h))) {
+      return record[String(h)];
+    }
     for (var k in record) {
-      if (k.replace(/^\ufeff/, '').toLowerCase() === cleanHeader.toLowerCase()) {
+      if (normalizeHeaderName(k) === cleanHeader) {
         return record[k];
       }
     }
@@ -606,7 +715,7 @@ function doGet(e) {
     // 2. Безопасное чтение ТОЛЬКО разрешённых таблиц с обязательным familyId
     var tableParam = (e && e.parameter && e.parameter.table) || '';
     var familyId = (e && e.parameter && e.parameter.familyId) || '';
-    var allowedTables = ['expenses', 'biomarkers', 'scores', 'invites'];
+    var allowedTables = ['expenses', 'biomarkers', 'scores', 'invites', 'meals'];
     if (tableParam === 'users' || tableParam === 'codes' || allowedTables.indexOf(tableParam) === -1) {
       return jsonResponse({ success: false, error: 'FORBIDDEN', message: 'Доступ к этой таблице закрыт.' });
     }
@@ -953,6 +1062,87 @@ function handleSyncBiomarkers(ss, payload) {
   return jsonResponse({ success: true, count: count });
 }
 
+function upsertByIdAndFamily(sheet, record, idField, familyId) {
+  if (!record || typeof record !== 'object') return { updated: false, appended: false };
+  var data = sheet.getDataRange().getValues();
+  var idIdx = getHeaderIndex(data, [idField]);
+  var pidIdx = getHeaderIndex(data, ['персональный_id']);
+  var idValue = String(record[idField] || '');
+
+  var foundRow = -1;
+  if (idIdx !== -1 && pidIdx !== -1 && idValue) {
+    for (var i = 1; i < data.length; i++) {
+      if ((data[i][idIdx] || '').toString() === idValue && (data[i][pidIdx] || '').toString() === familyId) {
+        foundRow = i;
+        break;
+      }
+    }
+  }
+
+  if (foundRow === -1) {
+    appendRecordToSheet(sheet, record);
+    return { updated: false, appended: true };
+  }
+
+  var headers = data[0];
+  for (var c = 0; c < headers.length; c++) {
+    var cleanHeader = normalizeHeaderName(headers[c]);
+    if (cleanHeader === '') continue;
+    var matchedKey = null;
+    if (Object.prototype.hasOwnProperty.call(record, String(headers[c]))) {
+      matchedKey = String(headers[c]);
+    } else {
+      for (var k in record) {
+        if (normalizeHeaderName(k) === cleanHeader) { matchedKey = k; break; }
+      }
+    }
+    if (matchedKey !== null) {
+      sheet.getRange(foundRow + 1, c + 1).setValue(record[matchedKey]);
+    }
+  }
+  return { updated: true, appended: false };
+}
+
+function deleteByIdAndFamily(sheet, idField, idValue, familyId) {
+  var data = sheet.getDataRange().getValues();
+  var idIdx = getHeaderIndex(data, [idField]);
+  var pidIdx = getHeaderIndex(data, ['персональный_id']);
+  if (idIdx === -1 || pidIdx === -1) return 0;
+  var deleted = 0;
+  for (var i = data.length - 1; i >= 1; i--) {
+    if ((data[i][idIdx] || '').toString() === String(idValue) && (data[i][pidIdx] || '').toString() === familyId) {
+      sheet.deleteRow(i + 1);
+      deleted++;
+    }
+  }
+  return deleted;
+}
+
+function handleSyncMeal(ss, payload) {
+  var record = payload.data || {};
+  var familyId = payload.familyId || record['Персональный_ID'] || '';
+  if (!familyId) return jsonResponse({ success: false, error: 'FAMILY_REQUIRED', message: 'familyId обязателен.' });
+
+  record['Персональный_ID'] = familyId;
+  if (!record['ID_Записи']) record['ID_Записи'] = payload.id || Utilities.getUuid();
+
+  var sheet = resolveSheet(ss, 'meals');
+  var res = upsertByIdAndFamily(sheet, record, 'ID_Записи', familyId);
+  logApi('syncMeal', familyId, res.updated ? 'UPDATED' : 'APPENDED');
+  return jsonResponse({ success: true, id: record['ID_Записи'], updated: res.updated });
+}
+
+function handleDeleteMeal(ss, payload) {
+  var familyId = payload.familyId || '';
+  var id = payload.id || '';
+  if (!familyId || !id) return jsonResponse({ success: false, error: 'INVALID_INPUT', message: 'Требуются familyId и id.' });
+
+  var sheet = resolveSheet(ss, 'meals');
+  var deleted = deleteByIdAndFamily(sheet, 'ID_Записи', id, familyId);
+  logApi('deleteMeal', familyId, 'OK');
+  return jsonResponse({ success: true, deleted: deleted });
+}
+
 function handlePullAll(ss, payload) {
   var familyId = payload.familyId || '';
   if (!familyId) return jsonResponse({ success: false, error: 'FAMILY_REQUIRED', message: 'familyId обязателен.' });
@@ -961,6 +1151,7 @@ function handlePullAll(ss, payload) {
   var biomarkers = readFamilyTable(ss, 'biomarkers', familyId);
   var scores = readFamilyTable(ss, 'scores', familyId);
   var invites = readFamilyTable(ss, 'invites', familyId);
+  var meals = readFamilyTable(ss, 'meals', familyId);
 
   var positions = [];
   var posSheet = ss.getSheetByName('Позиции_Чека');
@@ -974,6 +1165,7 @@ function handlePullAll(ss, payload) {
     biomarkers: biomarkers,
     scores: scores,
     invites: invites,
+    meals: meals,
     positions: positions
   });
 }
@@ -983,6 +1175,16 @@ function buildParsePrompt(mode) {
     return 'Ты медицинский OCR-ассистент. Распознай бланк лабораторных анализов и верни ТОЛЬКО валидный JSON без markdown. ' +
       'Схема: {"date":"YYYY-MM-DD","laboratory":"название лаборатории","biomarkers":[{"name":"название","value":число,"unit":"ед. изм.","refMin":число,"refMax":число,"status":"normal|low|high"}]}. ' +
       'status вычисляй из сравнения value с refMin/refMax. Если поле неизвестно, используй null или пустую строку.';
+  }
+  if (mode === 'food') {
+    return 'Ты ассистент-диетолог. Распознай еду на фотографии (тарелку, продукт или приём пищи) и верни ТОЛЬКО валидный JSON без markdown и пояснений. ' +
+      'Схема: {"dishes":[{"name":"название блюда/продукта","weightGrams":число}],"totalWeightGrams":число,"calories":число,"proteinGrams":число,"fatGrams":число,"carbsGrams":число,"assessment":"краткая оценка состава (1-2 предложения)","recommendation":"краткая рекомендация (1-2 предложения)"}. ' +
+      'Числа ориентировочные. Если поле неизвестно, используй null или 0.';
+  }
+  if (mode === 'nutrition_review') {
+    return 'Ты врач-диетолог доказательной медицины. Проанализируй предоставленный JSON-контекст: биомаркеры пациента (особенно отклонения от нормы), параметры профиля (пол, возраст, рост, вес) и сводку питания за последние 7–14 дней. ' +
+      'Верни ТОЛЬКО валидный JSON без markdown. Схема: {"deficits":[{"title":"на что обратить внимание","detail":"пояснение"}],"addProducts":["продукты, которые стоит добавить"],"limitProducts":["продукты, которые стоит ограничить"],"conclusion":"общий вывод и рекомендации"}. ' +
+      'Ответ должен быть персонализированным и на русском языке.';
   }
   return 'Ты медицинский OCR-ассистент. Распознай чек/счёт и верни ТОЛЬКО валидный JSON без markdown. ' +
     'Схема: {"merchant":"клиника/аптека","date":"YYYY-MM-DD","total":число,"category":"Анализы|Приём врача|Лекарства|Стоматология|Диагностика|Прочее",' +
@@ -995,14 +1197,33 @@ function handleParseDocument(payload) {
     return jsonResponse({ success: false, error: 'GEMINI_KEY_MISSING', message: 'GEMINI_API_KEY не задан в свойствах скрипта.' });
   }
 
-  var mode = payload.mode === 'analysis' ? 'analysis' : 'receipt';
+  var mode = payload.mode;
+  if (mode !== 'analysis' && mode !== 'receipt' && mode !== 'food' && mode !== 'nutrition_review') {
+    mode = 'receipt';
+  }
   var imageBase64 = payload.image || payload.base64 || '';
   var mimeType = payload.mimeType || 'image/jpeg';
-  if (!imageBase64) {
-    return jsonResponse({ success: false, error: 'NO_IMAGE', message: 'Не передано изображение/документ.' });
+
+  // Режимы: 'nutrition_review' принимает текстовый JSON-контекст без изображения;
+  // остальные режимы требуют изображение.
+  var parts = [];
+  if (mode === 'nutrition_review') {
+    var contextText = typeof payload.context === 'string'
+      ? payload.context
+      : JSON.stringify(payload.context || {});
+    if (!contextText || contextText === '{}' || contextText === 'null') {
+      return jsonResponse({ success: false, error: 'NO_CONTEXT', message: 'Не передан контекст анализов и рациона.' });
+    }
+    parts.push({ text: contextText });
+    parts.push({ text: buildParsePrompt(mode) });
+  } else {
+    if (!imageBase64) {
+      return jsonResponse({ success: false, error: 'NO_IMAGE', message: 'Не передано изображение/документ.' });
+    }
+    parts.push({ inline_data: { mime_type: mimeType, data: imageBase64 } });
+    parts.push({ text: buildParsePrompt(mode) });
   }
 
-  var prompt = buildParsePrompt(mode);
   var models = ['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen'];
   var start = new Date().getTime();
   var lastError = '';
@@ -1011,14 +1232,7 @@ function handleParseDocument(payload) {
     var modelName = models[m];
     var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':generateContent?key=' + apiKey;
     var body = {
-      contents: [
-        {
-          parts: [
-            { inline_data: { mime_type: mimeType, data: imageBase64 } },
-            { text: prompt }
-          ]
-        }
-      ],
+      contents: [{ parts: parts }],
       generationConfig: {
         temperature: 0.1,
         responseMimeType: 'application/json',
@@ -1033,10 +1247,10 @@ function handleParseDocument(payload) {
       if (code >= 200 && code < 300) {
         var parsed = JSON.parse(text);
         var jsonText = '';
-        var parts = parsed && parsed.candidates && parsed.candidates[0] && parsed.candidates[0].content && parsed.candidates[0].content.parts;
-        if (parts) {
-          for (var p = 0; p < parts.length; p++) {
-            if (parts[p].text) jsonText += parts[p].text;
+        var respParts = parsed && parsed.candidates && parsed.candidates[0] && parsed.candidates[0].content && parsed.candidates[0].content.parts;
+        if (respParts) {
+          for (var p = 0; p < respParts.length; p++) {
+            if (respParts[p].text) jsonText += respParts[p].text;
           }
         }
         var data = jsonText ? JSON.parse(jsonText) : {};
@@ -1109,6 +1323,12 @@ function doPost(e) {
     }
     if (action === 'syncBiomarkers') {
       return handleSyncBiomarkers(ss, payload);
+    }
+    if (action === 'syncMeal') {
+      return handleSyncMeal(ss, payload);
+    }
+    if (action === 'deleteMeal') {
+      return handleDeleteMeal(ss, payload);
     }
     if (action === 'pullAll') {
       return handlePullAll(ss, payload);
