@@ -167,10 +167,13 @@ export const DoctorPage: React.FC = () => {
           }]);
           return;
         }
+        const errText = data?.success === true && !data?.text
+          ? 'Бэкенд вернул пустой ответ (возможно, не опубликована новая версия Google Apps Script)'
+          : (data?.message || data?.error || 'Ошибка сервера.');
         setMessages((prev) => [...prev, {
           id: crypto.randomUUID(),
           sender: 'ai',
-          text: `⚠️ ${data?.message || data?.error || 'Ошибка сервера.'}`,
+          text: `⚠️ ${errText}`,
           time: nowTime(),
           model: 'error',
         }]);

@@ -261,7 +261,22 @@ export async function parseDocument(
       body: JSON.stringify({ action: 'parseDocument', mode, image: imageBase64, mimeType, context }),
       signal: controller.signal,
     });
-    return await res.json();
+    const data = await res.json();
+    // Протокол требует, чтобы успешный ответ обязательно содержал распарсенные данные.
+    // Если сервер вернул { success: true } без объекта data (например, старая версия шлюза
+    // провалилась в дефолтную ветку) — считаем это ошибкой протокола.
+    if (
+      data &&
+      data.success === true &&
+      (!data.data || typeof data.data !== 'object' || Array.isArray(data.data) || Object.keys(data.data).length === 0)
+    ) {
+      return {
+        success: false,
+        error: 'EMPTY_RESPONSE',
+        message: 'Бэкенд вернул пустой ответ (возможно, не опубликована новая версия Google Apps Script)',
+      };
+    }
+    return data;
   } catch (err: any) {
     return { success: false, error: 'PARSE_FAILED', message: err.name === 'AbortError' ? 'Превышен таймаут запроса (90 секунд).' : (err.message || 'Сетевая ошибка.') };
   } finally {

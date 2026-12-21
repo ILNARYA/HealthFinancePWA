@@ -1192,16 +1192,24 @@ function buildParsePrompt(mode) {
 }
 
 function handleParseDocument(payload) {
-  var apiKey = getGeminiApiKey();
-  if (!apiKey) {
-    return jsonResponse({ success: false, error: 'GEMINI_KEY_MISSING', message: 'GEMINI_API_KEY не задан в свойствах скрипта.' });
-  }
-
   var mode = payload.mode;
   if (mode !== 'analysis' && mode !== 'receipt' && mode !== 'food' && mode !== 'nutrition_review') {
     mode = 'receipt';
   }
-  var imageBase64 = payload.image || payload.base64 || '';
+  var email = (payload.email || '').trim().toLowerCase();
+  var familyId = payload.familyId || '';
+  var logKey = email || familyId || '';
+  logApi('parseDocument:' + mode, logKey, 'STARTED');
+
+  var apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    var keyMsg = 'GEMINI_API_KEY не задан в свойствах скрипта.';
+    logErrorToSheet('parseDocument', 'Отсутствует GEMINI_API_KEY', logKey, mode);
+    logApi('parseDocument:' + mode, logKey, 'ERROR: NO_KEY');
+    return jsonResponse({ success: false, error: 'GEMINI_KEY_MISSING', message: keyMsg });
+  }
+
+  var imageBase64 = payload.image || payload.base64 || payload.imageBase64 || payload.fileBase64 || '';
   var mimeType = payload.mimeType || 'image/jpeg';
 
   // Режимы: 'nutrition_review' принимает текстовый JSON-контекст без изображения;
@@ -1212,12 +1220,16 @@ function handleParseDocument(payload) {
       ? payload.context
       : JSON.stringify(payload.context || {});
     if (!contextText || contextText === '{}' || contextText === 'null') {
+      logErrorToSheet('parseDocument', 'Не передан контекст анализов и рациона', logKey, mode);
+      logApi('parseDocument:' + mode, logKey, 'ERROR: NO_CONTEXT');
       return jsonResponse({ success: false, error: 'NO_CONTEXT', message: 'Не передан контекст анализов и рациона.' });
     }
     parts.push({ text: contextText });
     parts.push({ text: buildParsePrompt(mode) });
   } else {
     if (!imageBase64) {
+      logErrorToSheet('parseDocument', 'Не передано изображение/документ', logKey, mode);
+      logApi('parseDocument:' + mode, logKey, 'ERROR: NO_IMAGE');
       return jsonResponse({ success: false, error: 'NO_IMAGE', message: 'Не передано изображение/документ.' });
     }
     parts.push({ inline_data: { mime_type: mimeType, data: imageBase64 } });
@@ -1253,9 +1265,20 @@ function handleParseDocument(payload) {
             if (respParts[p].text) jsonText += respParts[p].text;
           }
         }
-        var data = jsonText ? JSON.parse(jsonText) : {};
-        logApi('parseDocument', mode + ':' + modelName, 'OK');
-        return jsonResponse({ success: true, mode: mode, model: modelName, elapsedMs: new Date().getTime() - start, data: data });
+        var data = {};
+        try {
+          data = jsonText ? JSON.parse(jsonText) : {};
+        } catch (jsonErr) {
+          lastError = 'Некорректный JSON от модели ' + modelName + ': ' + jsonErr.toString();
+          logErrorToSheet('parseDocument', lastError, logKey, jsonText.substring(0, 300));
+          break;
+        }
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+          lastError = 'Пустой результат от модели ' + modelName;
+          break;
+        }
+        logApi('parseDocument:' + mode, logKey, 'SUCCESS (' + modelName + ')');
+        return jsonResponse({ success: true, mode: mode, data: data, model: modelName, elapsedMs: new Date().getTime() - start });
       } else {
         lastError = 'HTTP ' + code + ': ' + text.substring(0, 300);
         if (code === 503 || code === 429) {
@@ -1270,7 +1293,8 @@ function handleParseDocument(payload) {
     }
   }
 
-  logApi('parseDocument', mode, 'FAILED');
+  logErrorToSheet('parseDocument', lastError, logKey, mode);
+  logApi('parseDocument:' + mode, logKey, 'ERROR');
   return jsonResponse({ success: false, error: 'PARSE_FAILED', message: lastError });
 }
 
@@ -1279,12 +1303,34 @@ function doPost(e) {
     var ss = getSpreadsheet();
     initializeAllSheets(ss);
 
-    if (!e || !e.postData || !e.postData.contents) {
-      return jsonResponse({ success: false, error: 'Empty post data' });
+    // Надёжное извлечение тела запроса: основной путь — e.postData.contents (text/plain),
+    // резервный — e.parameter.payload (если шлюз перекодировал тело в form-параметр).
+    var rawBody = '';
+    if (e && e.postData && e.postData.contents) {
+      rawBody = String(e.postData.contents);
+    } else if (e && e.parameter && e.parameter.payload) {
+      rawBody = String(e.parameter.payload);
+    }
+    if (!rawBody) {
+      logErrorToSheet('doPost', 'Пустое тело запроса', '', '');
+      return jsonResponse({ success: false, error: 'EMPTY_BODY', message: 'Пустое тело запроса.' });
     }
 
-    var payload = JSON.parse(e.postData.contents);
-    var action = payload.action || 'sync';
+    var payload = {};
+    try {
+      payload = JSON.parse(rawBody);
+    } catch (parseErr) {
+      logErrorToSheet('doPost', 'Некорректный JSON: ' + parseErr.toString(), '', rawBody.substring(0, 300));
+      return jsonResponse({ success: false, error: 'INVALID_JSON', message: 'Некорректный JSON в теле запроса.' });
+    }
+
+    var action = payload.action || '';
+    var requestEmail = (payload.email || payload.familyId || '').toString().toLowerCase();
+    logApi(action || 'unknown', requestEmail, 'RECEIVED');
+
+    if (!action) {
+      return jsonResponse({ success: false, error: 'UNKNOWN_ACTION', message: 'Не передан параметр action.' });
+    }
 
     // 1. ОТПРАВКА 6-ЗНАЧНОГО КОДА (генерация и отправка на сервере)
     if (action === 'sendVerificationCode' || action === 'sendPasswordResetCode' || action === 'sendPinResetCode') {
@@ -1397,7 +1443,8 @@ function doPost(e) {
       return jsonResponse({ success: true, message: 'Record appended', table: targetTable });
     }
 
-    return jsonResponse({ success: true, message: 'OK' });
+    logApi(action || 'unknown', requestEmail, 'UNKNOWN_ACTION');
+    return jsonResponse({ success: false, error: 'UNKNOWN_ACTION', message: 'Неизвестное действие: ' + (action || '(пусто)') });
   } catch (err) {
     return jsonResponse({ success: false, error: err.toString() });
   }
@@ -1407,11 +1454,14 @@ function handleGeminiChat(payload) {
   var userPrompt = payload.prompt || payload.text || '';
   var passedSystemInstruction = payload.systemInstruction || '';
   var userEmail = (payload.email || '').trim().toLowerCase();
+  logApi('geminiChat', userEmail, 'STARTED');
 
   // Приоритетно берем GEMINI_API_KEY из «Свойств скрипта» (Project Settings), затем из payload
   var apiKey = getGeminiApiKey(payload.apiKey);
 
   if (!apiKey) {
+    logErrorToSheet('GeminiChat', 'Отсутствует GEMINI_API_KEY', userEmail, userPrompt.substring(0, 100));
+    logApi('geminiChat', userEmail, 'ERROR: NO_KEY');
     return jsonResponse({
       success: false,
       error: 'GEMINI_KEY_MISSING',
@@ -1610,6 +1660,7 @@ function handleGeminiChat(payload) {
       }
     }
 
+    logApi('geminiChat', userEmail, 'SUCCESS (' + usedModel + ')');
     return jsonResponse({
       success: true,
       model: usedModel,
@@ -1621,6 +1672,7 @@ function handleGeminiChat(payload) {
   if (lastError.indexOf('UrlFetchApp') !== -1 || lastError.indexOf('external_request') !== -1) {
     var authMsg = 'В Google Apps Script не подтверждены права на внешние запросы к Gemini (UrlFetchApp). Выберите функцию "authorizeAllPermissions" в редакторе скрипта и нажмите "Выполнить" (Run ▶).';
     logErrorToSheet('GeminiChat', 'Отсутствует разрешение UrlFetchApp', userEmail, authMsg);
+    logApi('geminiChat', userEmail, 'ERROR: URLFETCH_NOT_AUTHORIZED');
     return jsonResponse({
       success: false,
       error: 'URLFETCH_NOT_AUTHORIZED',
@@ -1629,6 +1681,7 @@ function handleGeminiChat(payload) {
   }
 
   logErrorToSheet('GeminiChat', lastError, userEmail, userPrompt.substring(0, 100));
+  logApi('geminiChat', userEmail, 'ERROR');
 
   return jsonResponse({
     success: false,
