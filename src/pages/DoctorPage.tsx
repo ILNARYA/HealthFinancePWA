@@ -132,6 +132,9 @@ export const DoctorPage: React.FC = () => {
     setInput('');
     setLoading(true);
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 180000);
+
     try {
       if (!appsScriptUrl || !appsScriptUrl.includes('script.google.com')) {
         setMessages((prev) => [...prev, {
@@ -153,6 +156,7 @@ export const DoctorPage: React.FC = () => {
           systemInstruction: buildContext(),
           email: userProfile.email || '',
         }),
+        signal: controller.signal,
       });
 
       if (res.ok) {
@@ -196,6 +200,7 @@ export const DoctorPage: React.FC = () => {
         model: 'error',
       }]);
     } finally {
+      clearTimeout(timer);
       setLoading(false);
     }
   };

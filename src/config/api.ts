@@ -252,7 +252,7 @@ export async function parseDocument(
   if (!url) return { success: false, error: 'NO_GATEWAY', message: 'Не настроен URL шлюза Apps Script.' };
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 90000);
+  const timer = setTimeout(() => controller.abort(), 180000);
 
   try {
     const res = await fetch(url, {
@@ -278,7 +278,7 @@ export async function parseDocument(
     }
     return data;
   } catch (err: any) {
-    return { success: false, error: 'PARSE_FAILED', message: err.name === 'AbortError' ? 'Превышен таймаут запроса (90 секунд).' : (err.message || 'Сетевая ошибка.') };
+    return { success: false, error: 'PARSE_FAILED', message: err.name === 'AbortError' ? 'Превышен таймаут запроса (180 секунд / 3 минуты).' : (err.message || 'Сетевая ошибка.') };
   } finally {
     clearTimeout(timer);
   }

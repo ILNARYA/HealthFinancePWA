@@ -1236,7 +1236,7 @@ function handleParseDocument(payload) {
     parts.push({ text: buildParsePrompt(mode) });
   }
 
-  var models = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.1-flash-lite'];
+  var models = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
   var maxTokens = mode === 'analysis' ? 2048 : 1024;
   var start = new Date().getTime();
   var lastError = '';
@@ -1249,8 +1249,7 @@ function handleParseDocument(payload) {
       generationConfig: {
         temperature: 0.2,
         maxOutputTokens: maxTokens,
-        responseMimeType: 'application/json',
-        thinkingConfig: { thinkingBudget: 0 }
+        responseMimeType: 'application/json'
       }
     };
 
@@ -1558,11 +1557,13 @@ function handleGeminiChat(payload) {
   contents.push({ role: 'user', parts: [{ text: userPrompt }] });
 
   // ======= КАСКАД МОДЕЛЕЙ GOOGLE AI STUDIO (БЫСТРЫЙ, 1 ПОПЫТКА НА МОДЕЛЬ) =======
-  // 1. gemini-4-hydrogen (подтверждён реальным SUCCESS в логах — ставим первой)
+  // От самых быстрых Flash-Lite/Flash к резервной Gemini 4.
+  // 1. gemini-3.5-flash-lite
   // 2. gemini-3.8-flash
   // 3. gemini-3.1-flash-lite
+  // 4. gemini-4-hydrogen
   var requestedModel = (payload.model || '').trim();
-  var defaultModels = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.1-flash-lite'];
+  var defaultModels = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
   var models = requestedModel
     ? [requestedModel].concat(defaultModels.filter(function(m){ return m !== requestedModel; }))
     : defaultModels;
@@ -1584,10 +1585,7 @@ function handleGeminiChat(payload) {
       generationConfig: {
         temperature: 0.4,
         topP: 0.95,
-        maxOutputTokens: 2500,
-        thinkingConfig: {
-          thinkingLevel: 'low'
-        }
+        maxOutputTokens: 2500
       }
     };
 
