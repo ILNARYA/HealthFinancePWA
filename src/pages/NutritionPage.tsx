@@ -174,7 +174,7 @@ export const NutritionPage: React.FC = () => {
     setFoodLoading(true);
     setFoodStep('Сжатие фото...');
     try {
-      const compressed = await compressImage(file, 1024, 0.75);
+      const compressed = await compressImage(file, 800, 0.7);
       setFoodStep('Распознавание блюда через Gemini...');
       const res = await parseDocument('food', compressed.base64, compressed.mimeType);
       if (res?.success && res.data) {

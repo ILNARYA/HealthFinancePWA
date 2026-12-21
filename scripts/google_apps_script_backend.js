@@ -1236,7 +1236,8 @@ function handleParseDocument(payload) {
     parts.push({ text: buildParsePrompt(mode) });
   }
 
-  var models = ['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen'];
+  var models = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.1-flash-lite'];
+  var maxTokens = mode === 'analysis' ? 2048 : 1024;
   var start = new Date().getTime();
   var lastError = '';
 
@@ -1246,7 +1247,8 @@ function handleParseDocument(payload) {
     var body = {
       contents: [{ parts: parts }],
       generationConfig: {
-        temperature: 0.1,
+        temperature: 0.2,
+        maxOutputTokens: maxTokens,
         responseMimeType: 'application/json',
         thinkingConfig: { thinkingBudget: 0 }
       }
@@ -1271,30 +1273,28 @@ function handleParseDocument(payload) {
         } catch (jsonErr) {
           lastError = 'Некорректный JSON от модели ' + modelName + ': ' + jsonErr.toString();
           logErrorToSheet('parseDocument', lastError, logKey, jsonText.substring(0, 300));
-          break;
+          continue;
         }
         if (!data || typeof data !== 'object' || Array.isArray(data)) {
           lastError = 'Пустой результат от модели ' + modelName;
-          break;
+          continue;
         }
-        logApi('parseDocument:' + mode, logKey, 'SUCCESS (' + modelName + ')');
+        var elapsedSec = ((new Date().getTime() - start) / 1000).toFixed(1);
+        logApi('parseDocument:' + mode, logKey, 'SUCCESS (' + modelName + ', ' + elapsedSec + 's)');
         return jsonResponse({ success: true, mode: mode, data: data, model: modelName, elapsedMs: new Date().getTime() - start });
       } else {
         lastError = 'HTTP ' + code + ': ' + text.substring(0, 300);
-        if (code === 503 || code === 429) {
-          Utilities.sleep(1000);
-          continue;
-        }
-        break;
+        // Любая ошибка (404/429/503) → мгновенно следующая модель без пауз.
       }
     } catch (err) {
       lastError = err.toString();
-      break;
+      // Таймаут/сетевая ошибка → мгновенно следующая модель.
     }
   }
 
+  var elapsedSec = ((new Date().getTime() - start) / 1000).toFixed(1);
   logErrorToSheet('parseDocument', lastError, logKey, mode);
-  logApi('parseDocument:' + mode, logKey, 'ERROR');
+  logApi('parseDocument:' + mode, logKey, 'ERROR (' + elapsedSec + 's)');
   return jsonResponse({ success: false, error: 'PARSE_FAILED', message: lastError });
 }
 
@@ -1557,16 +1557,17 @@ function handleGeminiChat(payload) {
   }
   contents.push({ role: 'user', parts: [{ text: userPrompt }] });
 
-  // ======= КАСКАД МОДЕЛЕЙ GOOGLE AI STUDIO (LATE 2026) С EXPONENTIAL BACKOFF =======
-  // 1. gemini-4-hydrogen (ноябрь 2026 — сверхбыстрый мультимодальный флагман Gemini 4)
-  // 2. gemini-3.8-flash (сентябрь 2026 — скоростная Flash-модель)
-  // 3. gemini-4-argon (октябрь 2026 — углубленное клиническое рассуждение)
+  // ======= КАСКАД МОДЕЛЕЙ GOOGLE AI STUDIO (БЫСТРЫЙ, 1 ПОПЫТКА НА МОДЕЛЬ) =======
+  // 1. gemini-4-hydrogen (подтверждён реальным SUCCESS в логах — ставим первой)
+  // 2. gemini-3.8-flash
+  // 3. gemini-3.1-flash-lite
   var requestedModel = (payload.model || '').trim();
-  var defaultModels = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-4-argon'];
+  var defaultModels = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.1-flash-lite'];
   var models = requestedModel
     ? [requestedModel].concat(defaultModels.filter(function(m){ return m !== requestedModel; }))
     : defaultModels;
 
+  var startMs = new Date().getTime();
   var lastError = '';
   var successfulReply = '';
   var usedModel = '';
@@ -1590,57 +1591,43 @@ function handleGeminiChat(payload) {
       }
     };
 
-    var maxAttempts = 2; // При временном 503 делаем повтор с паузой
-    for (var attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        var options = {
-          method: 'post',
-          contentType: 'application/json',
-          payload: JSON.stringify(body),
-          muteHttpExceptions: true
-        };
+    try {
+      var options = {
+        method: 'post',
+        contentType: 'application/json',
+        payload: JSON.stringify(body),
+        muteHttpExceptions: true
+      };
 
-        var res = UrlFetchApp.fetch(url, options);
-        var code = res.getResponseCode();
-        var responseText = res.getContentText();
+      var res = UrlFetchApp.fetch(url, options);
+      var code = res.getResponseCode();
+      var responseText = res.getContentText();
 
-        if (code >= 200 && code < 300) {
-          var parsed = JSON.parse(responseText);
-          var reply = '';
-          if (parsed && parsed.candidates && parsed.candidates[0] && parsed.candidates[0].content && parsed.candidates[0].content.parts) {
-            var parts = parsed.candidates[0].content.parts;
-            for (var p = 0; p < parts.length; p++) {
-              if (parts[p].thought === true) continue;
-              if (parts[p].text) reply += parts[p].text;
-            }
+      if (code >= 200 && code < 300) {
+        var parsed = JSON.parse(responseText);
+        var reply = '';
+        if (parsed && parsed.candidates && parsed.candidates[0] && parsed.candidates[0].content && parsed.candidates[0].content.parts) {
+          var parts = parsed.candidates[0].content.parts;
+          for (var p = 0; p < parts.length; p++) {
+            if (parts[p].thought === true) continue;
+            if (parts[p].text) reply += parts[p].text;
           }
-
-          if (reply && reply.trim()) {
-            successfulReply = reply.trim();
-            usedModel = modelName;
-            break;
-          } else {
-            lastError = 'Пустой ответ от модели ' + modelName;
-          }
-        } else if (code === 503 || code === 429) {
-          // Временный всплеск нагрузки на серверах Google — делаем Exponential Backoff
-          lastError = 'HTTP ' + code + ' (' + modelName + '): временный всплеск нагрузки на серверах Google (попытка ' + attempt + '/' + maxAttempts + ')';
-          Logger.log(lastError);
-          if (attempt < maxAttempts) {
-            Utilities.sleep(1500 * attempt);
-          }
-        } else {
-          lastError = 'HTTP ' + code + ' (' + modelName + '): ' + responseText;
-          break; // При ошибках 400/404 переходим к следующей модели
         }
-      } catch (e) {
-        lastError = 'Exception (' + modelName + '): ' + e.toString();
-        break;
-      }
-    }
 
-    if (successfulReply) {
-      break; // Успешно получили ответ!
+        if (reply && reply.trim()) {
+          successfulReply = reply.trim();
+          usedModel = modelName;
+          break;
+        } else {
+          lastError = 'Пустой ответ от модели ' + modelName;
+        }
+      } else {
+        lastError = 'HTTP ' + code + ' (' + modelName + '): ' + responseText;
+        // Любая ошибка (404/429/503) → мгновенно следующая модель без пауз и повторов.
+      }
+    } catch (e) {
+      lastError = 'Exception (' + modelName + '): ' + e.toString();
+      // Таймаут/сетевая ошибка → мгновенно следующая модель.
     }
   }
 
@@ -1660,7 +1647,8 @@ function handleGeminiChat(payload) {
       }
     }
 
-    logApi('geminiChat', userEmail, 'SUCCESS (' + usedModel + ')');
+    var chatElapsedSec = ((new Date().getTime() - startMs) / 1000).toFixed(1);
+    logApi('geminiChat', userEmail, 'SUCCESS (' + usedModel + ', ' + chatElapsedSec + 's)');
     return jsonResponse({
       success: true,
       model: usedModel,
@@ -1681,7 +1669,8 @@ function handleGeminiChat(payload) {
   }
 
   logErrorToSheet('GeminiChat', lastError, userEmail, userPrompt.substring(0, 100));
-  logApi('geminiChat', userEmail, 'ERROR');
+  var chatErrElapsedSec = ((new Date().getTime() - startMs) / 1000).toFixed(1);
+  logApi('geminiChat', userEmail, 'ERROR (' + chatErrElapsedSec + 's)');
 
   return jsonResponse({
     success: false,
