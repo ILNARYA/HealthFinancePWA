@@ -1,7 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   Camera, Upload, X, Check, Loader2, Utensils, Plus,
-  Trash2, ChevronLeft, ChevronRight, Flame, Sparkles, Activity,
+  Trash2, ChevronLeft, ChevronRight, Flame, Sparkles, Activity, Pencil,
 } from 'lucide-react';
 import type { Meal, MealType, Biomarker } from '../types';
 import { useFamily } from '../context/FamilyContext';
@@ -31,6 +31,21 @@ interface NutritionReview {
   addProducts?: string[];
   limitProducts?: string[];
   conclusion?: string;
+}
+
+interface EditMealForm {
+  id: string;
+  date: string;
+  time: string;
+  memberName?: string;
+  mealType: MealType;
+  dishes: string;
+  weightGrams: string;
+  calories: string;
+  proteinGrams: string;
+  fatGrams: string;
+  carbsGrams: string;
+  aiComment: string;
 }
 
 const GOAL_OPTIONS: { value: NutritionGoal; label: string }[] = [
@@ -112,6 +127,9 @@ export const NutritionPage: React.FC = () => {
   const [reviewLoading, setReviewLoading] = useState(false);
   const [review, setReview] = useState<NutritionReview | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [selectedMeal, setSelectedMeal] = useState<Meal | null>(null);
+  const [editMode, setEditMode] = useState(false);
+  const [editForm, setEditForm] = useState<EditMealForm | null>(null);
 
   const age = Math.max(1, new Date().getFullYear() - (activeMember.birthYear || userProfile.birthYear || 1995));
   const height = activeMember.height ?? userProfile.height ?? 175;
@@ -144,22 +162,24 @@ export const NutritionPage: React.FC = () => {
     localStorage.setItem('app-nutrition-goal', goal);
   }, [goal]);
 
+  const buildMealRecord = (meal: Meal): Record<string, unknown> => ({
+    'ID_Записи': meal.id,
+    'Дата': meal.date,
+    'Время': meal.time,
+    'Член_семьи': meal.memberName || activeMember.name || '',
+    'Прием_пищи': MEAL_TYPE_LABELS[meal.mealType],
+    'Блюда': meal.dishes,
+    'Вес_г': meal.weightGrams,
+    'Ккал': meal.calories,
+    'Белки_г': meal.proteinGrams,
+    'Жиры_г': meal.fatGrams,
+    'Углеводы_г': meal.carbsGrams,
+    'Комментарий_ИИ': meal.aiComment || '',
+  });
+
   const addMealAndSync = (meal: Meal) => {
     setMeals((prev) => [meal, ...prev]);
-    pushMeal({
-      'ID_Записи': meal.id,
-      'Дата': meal.date,
-      'Время': meal.time,
-      'Член_семьи': activeMember.name || '',
-      'Прием_пищи': MEAL_TYPE_LABELS[meal.mealType],
-      'Блюда': meal.dishes,
-      'Вес_г': meal.weightGrams,
-      'Ккал': meal.calories,
-      'Белки_г': meal.proteinGrams,
-      'Жиры_г': meal.fatGrams,
-      'Углеводы_г': meal.carbsGrams,
-      'Комментарий_ИИ': meal.aiComment || '',
-    });
+    pushMeal(buildMealRecord(meal));
   };
 
   const handleFoodFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -261,6 +281,76 @@ export const NutritionPage: React.FC = () => {
   const handleDeleteMeal = (id: string) => {
     setMeals((prev) => prev.filter((m) => m.id !== id));
     deleteMealRemote(id);
+  };
+
+  const openMealDetail = (meal: Meal) => {
+    setSelectedMeal(meal);
+    setEditMode(false);
+    setEditForm(null);
+  };
+
+  const closeDetail = () => {
+    setSelectedMeal(null);
+    setEditMode(false);
+    setEditForm(null);
+  };
+
+  const updateEditForm = (patch: Partial<EditMealForm>) => {
+    setEditForm((prev) => (prev ? { ...prev, ...patch } : prev));
+  };
+
+  const startEditing = () => {
+    if (!selectedMeal) return;
+    setEditForm({
+      id: selectedMeal.id,
+      date: selectedMeal.date,
+      time: selectedMeal.time,
+      memberName: selectedMeal.memberName,
+      mealType: selectedMeal.mealType,
+      dishes: selectedMeal.dishes,
+      weightGrams: selectedMeal.weightGrams ? String(selectedMeal.weightGrams) : '',
+      calories: selectedMeal.calories ? String(selectedMeal.calories) : '',
+      proteinGrams: selectedMeal.proteinGrams ? String(selectedMeal.proteinGrams) : '',
+      fatGrams: selectedMeal.fatGrams ? String(selectedMeal.fatGrams) : '',
+      carbsGrams: selectedMeal.carbsGrams ? String(selectedMeal.carbsGrams) : '',
+      aiComment: selectedMeal.aiComment || '',
+    });
+    setEditMode(true);
+  };
+
+  const saveEdit = () => {
+    if (!editForm) return;
+    if (!editForm.dishes.trim()) {
+      setNotice('Укажите блюда.');
+      return;
+    }
+    const updated: Meal = {
+      id: editForm.id,
+      date: editForm.date,
+      time: editForm.time,
+      memberName: editForm.memberName,
+      mealType: editForm.mealType,
+      dishes: editForm.dishes.trim(),
+      weightGrams: Number(editForm.weightGrams) || 0,
+      calories: Number(editForm.calories) || 0,
+      proteinGrams: Number(editForm.proteinGrams) || 0,
+      fatGrams: Number(editForm.fatGrams) || 0,
+      carbsGrams: Number(editForm.carbsGrams) || 0,
+      aiComment: editForm.aiComment.trim() || undefined,
+    };
+    setMeals((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+    pushMeal(buildMealRecord(updated));
+    setSelectedMeal(updated);
+    setEditMode(false);
+    setEditForm(null);
+    setNotice('Изменения сохранены.');
+    setTimeout(() => setNotice(null), 3000);
+  };
+
+  const confirmDelete = () => {
+    if (!selectedMeal) return;
+    handleDeleteMeal(selectedMeal.id);
+    closeDetail();
   };
 
   const shiftDate = (days: number) => {
@@ -667,7 +757,19 @@ export const NutritionPage: React.FC = () => {
         ) : (
           <div className="space-y-2">
             {dayMeals.map((m) => (
-              <div key={m.id} className="bg-white dark:bg-[#161b26] rounded-2xl p-3 shadow-sm border border-purple-100/50 dark:border-purple-500/20 flex items-center gap-3 group">
+              <div
+                key={m.id}
+                onClick={() => openMealDetail(m)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    openMealDetail(m);
+                  }
+                }}
+                className="bg-white dark:bg-[#161b26] rounded-2xl p-3 shadow-sm border border-purple-100/50 dark:border-purple-500/20 flex items-center gap-3 cursor-pointer active:scale-[0.99] transition-all hover:border-purple-300 dark:hover:border-purple-700"
+              >
                 <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 flex items-center justify-center flex-shrink-0">
                   <Utensils size={18} />
                 </div>
@@ -678,22 +780,17 @@ export const NutritionPage: React.FC = () => {
                     </span>
                     {m.time && <span className="text-[10px] text-gray-400">{m.time}</span>}
                   </div>
-                  <p className="text-xs font-bold text-gray-900 dark:text-white truncate mt-0.5">{m.dishes}</p>
+                  <p className="text-xs font-bold text-gray-900 dark:text-white line-clamp-2 mt-0.5 leading-snug">{m.dishes}</p>
                   <p className="text-[10px] text-gray-400 mt-0.5">
+                    {m.weightGrams > 0 ? `${Math.round(m.weightGrams)} г · ` : ''}
                     Б {Math.round(m.proteinGrams)} · Ж {Math.round(m.fatGrams)} · У {Math.round(m.carbsGrams)} г
                   </p>
                 </div>
-                <div className="flex items-center gap-2 flex-shrink-0">
+                <div className="flex items-center gap-1.5 flex-shrink-0">
                   <span className="text-xs font-black text-gray-900 dark:text-white whitespace-nowrap">
                     {Math.round(m.calories)} ккал
                   </span>
-                  <button
-                    onClick={() => handleDeleteMeal(m.id)}
-                    className="p-1 text-gray-300 hover:text-rose-500 transition-colors"
-                    title="Удалить запись"
-                  >
-                    <Trash2 size={14} />
-                  </button>
+                  <ChevronRight size={16} className="text-gray-300 dark:text-gray-600" />
                 </div>
               </div>
             ))}
@@ -764,6 +861,170 @@ export const NutritionPage: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Meal detail / edit modal */}
+      {selectedMeal && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-sm animate-fade-in"
+          onClick={closeDetail}
+        >
+          <div
+            className="w-full max-w-[390px] max-h-[90vh] overflow-y-auto bg-white dark:bg-[#161b26] rounded-t-3xl p-5 animate-slide-up shadow-2xl border-t border-purple-500/20"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {editMode && editForm ? (
+              <>
+                <div className="flex items-center justify-between mb-4">
+                  <h2 className="text-base font-extrabold text-gray-900 dark:text-white">Редактирование записи</h2>
+                  <button onClick={() => { setEditMode(false); setEditForm(null); }} className="w-8 h-8 bg-gray-100 dark:bg-gray-800 rounded-full flex items-center justify-center text-gray-500 dark:text-gray-400">
+                    <X size={16} />
+                  </button>
+                </div>
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="text-[10px] font-bold text-gray-400 block mb-1.5">Приём пищи</label>
+                    <div className="flex gap-1.5 flex-wrap">
+                      {MEAL_TYPE_OPTIONS.map((o) => (
+                        <button
+                          key={o.value}
+                          type="button"
+                          onClick={() => updateEditForm({ mealType: o.value })}
+                          className={`px-2.5 py-1.5 rounded-xl text-[10px] font-bold border ${
+                            editForm.mealType === o.value
+                              ? 'bg-purple-700 text-white border-purple-700'
+                              : 'bg-gray-50 dark:bg-[#1a202c] text-gray-500 dark:text-gray-400 border-gray-200 dark:border-gray-700'
+                          }`}
+                        >
+                          {o.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-[10px] font-bold text-gray-400 block mb-1.5">Блюда / состав</label>
+                    <textarea
+                      value={editForm.dishes}
+                      onChange={(e) => updateEditForm({ dishes: e.target.value })}
+                      rows={2}
+                      placeholder="Например: Овсянка с бананом"
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-[#1a202c] text-gray-900 dark:text-white resize-none focus:outline-none focus:border-purple-500"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] font-bold text-gray-400 block mb-1">Вес (г)</label>
+                      <input type="number" step="any" value={editForm.weightGrams} onChange={(e) => updateEditForm({ weightGrams: e.target.value })} className="w-full px-2.5 py-2 text-xs rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-[#1a202c] text-gray-900 dark:text-white" />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-bold text-gray-400 block mb-1">Ккал</label>
+                      <input type="number" step="any" value={editForm.calories} onChange={(e) => updateEditForm({ calories: e.target.value })} className="w-full px-2.5 py-2 text-xs rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-[#1a202c] text-gray-900 dark:text-white" />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-bold text-gray-400 block mb-1">Белки (г)</label>
+                      <input type="number" step="any" value={editForm.proteinGrams} onChange={(e) => updateEditForm({ proteinGrams: e.target.value })} className="w-full px-2.5 py-2 text-xs rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-[#1a202c] text-gray-900 dark:text-white" />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-bold text-gray-400 block mb-1">Жиры (г)</label>
+                      <input type="number" step="any" value={editForm.fatGrams} onChange={(e) => updateEditForm({ fatGrams: e.target.value })} className="w-full px-2.5 py-2 text-xs rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-[#1a202c] text-gray-900 dark:text-white" />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="text-[10px] font-bold text-gray-400 block mb-1">Углеводы (г)</label>
+                      <input type="number" step="any" value={editForm.carbsGrams} onChange={(e) => updateEditForm({ carbsGrams: e.target.value })} className="w-full px-2.5 py-2 text-xs rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-[#1a202c] text-gray-900 dark:text-white" />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-[10px] font-bold text-gray-400 block mb-1.5">Комментарий ИИ-диетолога</label>
+                    <textarea
+                      value={editForm.aiComment}
+                      onChange={(e) => updateEditForm({ aiComment: e.target.value })}
+                      rows={3}
+                      placeholder="Оценка состава и рекомендация"
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-[#1a202c] text-gray-900 dark:text-white resize-none focus:outline-none focus:border-purple-500"
+                    />
+                  </div>
+
+                  <div className="flex gap-2 pt-1">
+                    <button onClick={saveEdit} className="flex-1 py-2.5 bg-purple-700 hover:bg-purple-800 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5">
+                      <Check size={14} />
+                      <span>Сохранить изменения</span>
+                    </button>
+                    <button onClick={() => { setEditMode(false); setEditForm(null); }} className="px-3 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 text-xs text-gray-500 dark:text-gray-400 font-semibold">
+                      Отмена
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="flex items-start justify-between mb-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 mb-1">
+                      <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 px-2 py-0.5 rounded">
+                        {MEAL_TYPE_LABELS[selectedMeal.mealType]}
+                      </span>
+                      {selectedMeal.time && <span className="text-[11px] text-gray-400">{selectedMeal.time}</span>}
+                    </div>
+                    <p className="text-xs text-gray-400">{selectedMeal.date}</p>
+                  </div>
+                  <button onClick={closeDetail} className="w-8 h-8 bg-gray-100 dark:bg-gray-800 rounded-full flex items-center justify-center text-gray-500 dark:text-gray-400 flex-shrink-0">
+                    <X size={16} />
+                  </button>
+                </div>
+
+                <div className="mb-3 p-3 rounded-2xl bg-gray-50 dark:bg-[#1a202c]/60 border border-gray-100 dark:border-gray-800">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400 mb-1">Блюда</p>
+                  <p className="text-sm font-bold text-gray-900 dark:text-white whitespace-pre-wrap leading-relaxed">{selectedMeal.dishes}</p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 mb-3">
+                  <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-[#1a202c]/60 border border-gray-100 dark:border-gray-800">
+                    <p className="text-[10px] text-gray-400">Вес</p>
+                    <p className="text-sm font-black text-gray-900 dark:text-white">{Math.round(selectedMeal.weightGrams)} г</p>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-[#1a202c]/60 border border-gray-100 dark:border-gray-800">
+                    <p className="text-[10px] text-gray-400">Калории</p>
+                    <p className="text-sm font-black text-gray-900 dark:text-white">{Math.round(selectedMeal.calories)} ккал</p>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-[#1a202c]/60 border border-gray-100 dark:border-gray-800">
+                    <p className="text-[10px] text-gray-400">Белки</p>
+                    <p className="text-sm font-black text-gray-900 dark:text-white">{Math.round(selectedMeal.proteinGrams)} г</p>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-[#1a202c]/60 border border-gray-100 dark:border-gray-800">
+                    <p className="text-[10px] text-gray-400">Жиры</p>
+                    <p className="text-sm font-black text-gray-900 dark:text-white">{Math.round(selectedMeal.fatGrams)} г</p>
+                  </div>
+                  <div className="col-span-2 p-2.5 rounded-xl bg-gray-50 dark:bg-[#1a202c]/60 border border-gray-100 dark:border-gray-800">
+                    <p className="text-[10px] text-gray-400">Углеводы</p>
+                    <p className="text-sm font-black text-gray-900 dark:text-white">{Math.round(selectedMeal.carbsGrams)} г</p>
+                  </div>
+                </div>
+
+                {selectedMeal.aiComment && (
+                  <div className="mb-3 p-3 rounded-2xl bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-100 dark:border-emerald-900/40">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300 mb-1">Комментарий ИИ-диетолога</p>
+                    <p className="text-xs text-gray-700 dark:text-gray-200 whitespace-pre-wrap leading-relaxed">{selectedMeal.aiComment}</p>
+                  </div>
+                )}
+
+                <div className="flex gap-2 pt-1">
+                  <button onClick={startEditing} className="flex-1 py-2.5 bg-purple-700 hover:bg-purple-800 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5">
+                    <Pencil size={14} />
+                    <span>Редактировать</span>
+                  </button>
+                  <button onClick={confirmDelete} className="px-3 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 text-xs font-bold flex items-center gap-1.5 border border-rose-200 dark:border-rose-800/50">
+                    <Trash2 size={14} />
+                    <span>Удалить</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
